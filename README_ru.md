@@ -42,7 +42,7 @@ flowchart LR
 
 После переноса на узле-источнике остаётся живая копия сессии в
 `session_manager.session_table`. При обратном переносе ядро отвечает
-`[CRIT] Duplicate UUID!` ([`switch_core_session.c:2414`](../../../switch_core_session.c:2414)).
+`[CRIT] Duplicate UUID!` ([`switch_core_session.c:2414`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_session.c:2414)).
 
 `purge` освобождает uuid **без сигнализации абоненту**:
 
@@ -55,9 +55,9 @@ flowchart LR
 5. `switch_channel_hangup(tmp)` + ожидание исчезновения из `session_table`.
 
 `process_cdr=false` — это штатный ключ ядра
-([`SWITCH_PROCESS_CDR_VARIABLE`](../../../include/switch_types.h:179)):
+([`SWITCH_PROCESS_CDR_VARIABLE`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/include/switch_types.h:179)):
 в `switch_core_session_reporting_state()` он выставляет `do_extra_handlers=0`
-([`switch_core_state_machine.c:876–908`](../../../switch_core_state_machine.c:876)),
+([`switch_core_state_machine.c:876–908`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c:876)),
 поэтому CDR-модули для погашенных ног не вызываются и на платформу не уходит
 CDR по «мёртвой» копии звонка. Событие `CHANNEL_HANGUP_COMPLETE` при этом
 всё равно фаерится и несёт `variable_process_cdr=false` — по нему платформа
@@ -65,16 +65,16 @@ CDR по «мёртвой» копии звонка. Событие `CHANNEL_HAN
 
 `force_process_cdr` для этого не нужен и не помогает: это не глобальный
 выключатель, а внутренний ключ CDR-модуля «писать ли b-leg при `log-b=false`»
-([`mod_json_cdr.c:455–460`](../../event_handlers/mod_json_cdr/mod_json_cdr.c:455)),
+([`mod_json_cdr.c:455–460`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/event_handlers/mod_json_cdr/mod_json_cdr.c:455)),
 и читается он **внутри** `my_on_reporting()`, который при `process_cdr=false`
 вообще не вызывается. По той же причине `process_cdr=false` не отключает
 `reporting`-хук (`SWITCH_API_REPORTING_HOOK_VARIABLE`,
-[`switch_core_state_machine.c:934`](../../../switch_core_state_machine.c:934)) —
+[`switch_core_state_machine.c:934`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c:934)) —
 он выполняется вне `do_extra_handlers`.
 
 Переименование перед hangup обязательно: `switch_core_recovery_untrack(force)`
 на hangup выполняет `delete from recovery where uuid=<uuid сессии>`
-([`switch_core_sqldb.c:3401`](../../../switch_core_sqldb.c:3401)) **без**
+([`switch_core_sqldb.c:3401`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_sqldb.c:3401)) **без**
 `hostname`/`runtime_uuid`, то есть на всех узлах. Погасив исходный uuid, мы
 уничтожили бы квитанцию, по которой выполняется перенос.
 
@@ -124,7 +124,7 @@ recovery с «удержанием» вызова (hold-technology) и ручн�
 ### 2.1. Патч ядра: `suppress_bye` в `mod_sofia`
 
 Единственная правка ядра — в `sofia_on_hangup()`
-([`mod_sofia.c:433`](../../endpoints/mod_sofia/mod_sofia.c:433), ориентир —
+([`mod_sofia.c:433`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c:433), ориентир —
 [upstream v1.11.3, строка 433](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c#L433)):
 сразу после `switch_mutex_lock(tech_pvt->sofia_mutex)` и **до** веток
 `kick`/BYE/CANCEL/refuse добавлено:
@@ -161,7 +161,7 @@ if (switch_true(switch_channel_get_variable(channel, "suppress_bye"))) {
 | sink-redirect (текущий) | BYE только на `127.0.0.1:9`, 408 нет, handle освобождается |
 
 Партнёрскую ногу это не отменяет: `tech_pvt->kick`
-([`mod_sofia.c:482`](../../endpoints/mod_sofia/mod_sofia.c:482)) выполняется
+([`mod_sofia.c:482`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c:482)) выполняется
 всегда и гасит партнёра через `switch_channel_hangup()`. Тихо — только если на
 партнёре заранее выставлен `suppress_bye` (это делает
 `ht_purge_suppress_partner()`); тогда его собственный `sofia_on_hangup()`
@@ -177,18 +177,21 @@ if (switch_true(switch_channel_get_variable(channel, "suppress_bye"))) {
 Идентификатор узла; задаётся в `vars.xml`. Без него `load` пишет CRIT, а все
 команды переноса возвращают `-ERR no switchs_uuid on this node`.
 
-### 2.3. `mod_tarantool`: колонки claim
+### 2.3. `mod_tarantool`: колонки claim и ESL
 
-В `recovery` должны существовать три колонки — они добавляются декларативно
-секцией `<addField>` в `tarantool.conf.xml`. **Все три обязательны:** без любой
-из них модуль не сможет ни заявить строку, ни отобрать её по владельцу, ни
-построить отчёт.
+В `recovery` должны существовать четыре колонки — они добавляются декларативно
+секцией `<addField>` в `tarantool.conf.xml`. **Первые три обязательны для
+claim:** без любой из них модуль не сможет ни заявить строку, ни отобрать её по
+владельцу, ни построить отчёт. `source_local_ip` нужна для cross-node `purge`
+источника (§6.3): без неё перенос работает, но источник не получает команду
+погасить свои сессии.
 
 | Колонка | Обязательность | Смысл |
 |---|---|---|
 | `takeover` | обязательна | флаг заявки: `1` — заявлено и участвует в переносе; `2` — заявлено, но не восстановлено (нет свободного порта), ждёт `takeover retry`; `0`/NULL — не заявлено |
 | `switchs_uuid` | обязательна | **текущий владелец** строки — узел-исполнитель; по этому полю идёт отбор (`takeover <switchs_uuid>`) и защита от повторного захвата (`runtime_uuid != ${runtime_uuid}`) |
 | `source_switchs_uuid` | обязательна | **предыдущий владелец**: claim переписывает его из `switchs_uuid` перед сменой владельца. Адрес возврата при откате батча; в шаблонах `{recovery.source_switchs_uuid}` — «узел, у которого забрали» |
+| `source_local_ip` | для cross-node purge | ESL-адрес узла-источника (`$${esl_ip}`, `varchar(64)`): host, по которому target отправляет `sessions_purge` (§5.5.5, §6.3). Заполняется на источнике через `<addField ... in-line="true"/>` |
 
 `switchs_uuid` меняется при каждом claim; `source_switchs_uuid` хранит
 предыдущего владельца (историческое происхождение после первого переноса
@@ -203,7 +206,7 @@ if (switch_true(switch_channel_get_variable(channel, "suppress_bye"))) {
 ### 2.5. Политика портов
 
 `local_media_port` из metadata применяется ядром буквально
-([`switch_core_media.c:14126`](../../../src/switch_core_media.c:14126)), а bind
+([`switch_core_media.c:14126`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/src/switch_core_media.c:14126)), а bind
 идёт с `SO_REUSEADDR` — конфликт не диагностируется. Модуль проверяет и при
 необходимости заменяет порт **в шаге переписи `local_media_ip`**, до recovery:
 
@@ -711,7 +714,7 @@ probe, **сохраняются как есть**, но не резервиру�
 Модуль происходит от FreeSWITCH
 (FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application)
 и использует его API (`switch_core_recovery_*` из
-[`switch_core_sqldb.c`](../../../switch_core_sqldb.c), recovery-механизм
+[`switch_core_sqldb.c`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_sqldb.c), recovery-механизм
 `mod_sofia`, `switch_rtp_request_port()` из
-[`switch_core_port_allocator.c`](../../../switch_core_port_allocator.c),
+[`switch_core_port_allocator.c`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_port_allocator.c),
 ESL-библиотеку из `libs/esl`), но не содержит кода других модулей.

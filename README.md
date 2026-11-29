@@ -43,7 +43,7 @@ flowchart LR
 
 After a takeover, a live copy of the session remains in the source node's
 `session_manager.session_table`. On a reverse takeover the core replies with
-`[CRIT] Duplicate UUID!` ([`switch_core_session.c:2414`](../../../switch_core_session.c:2414)).
+`[CRIT] Duplicate UUID!` ([`switch_core_session.c:2414`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_session.c:2414)).
 
 `purge` releases the uuid **without signalling the subscriber**:
 
@@ -57,9 +57,9 @@ After a takeover, a live copy of the session remains in the source node's
    `session_table`.
 
 `process_cdr=false` is a stock core key
-([`SWITCH_PROCESS_CDR_VARIABLE`](../../../include/switch_types.h:179)): in
+([`SWITCH_PROCESS_CDR_VARIABLE`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/include/switch_types.h:179)): in
 `switch_core_session_reporting_state()` it sets `do_extra_handlers=0`
-([`switch_core_state_machine.c:876–908`](../../../switch_core_state_machine.c:876)),
+([`switch_core_state_machine.c:876–908`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c:876)),
 so CDR modules are not invoked for the purged legs and no CDR for the "dead"
 call copy reaches the platform. The `CHANNEL_HANGUP_COMPLETE` event is still
 fired and carries `variable_process_cdr=false` — a platform that builds CDR
@@ -67,17 +67,17 @@ from ESL can filter the record by it.
 
 `force_process_cdr` is not needed here and does not help: it is not a global
 switch but an internal CDR-module key "write the b-leg even when `log-b=false`"
-([`mod_json_cdr.c:455–460`](../../event_handlers/mod_json_cdr/mod_json_cdr.c:455)),
+([`mod_json_cdr.c:455–460`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/event_handlers/mod_json_cdr/mod_json_cdr.c:455)),
 and it is read **inside** `my_on_reporting()`, which is not called at all when
 `process_cdr=false`. For the same reason `process_cdr=false` does not disable
 the `reporting` hook (`SWITCH_API_REPORTING_HOOK_VARIABLE`,
-[`switch_core_state_machine.c:934`](../../../switch_core_state_machine.c:934)) —
+[`switch_core_state_machine.c:934`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c:934)) —
 it runs outside `do_extra_handlers`.
 
 The rename before hangup is mandatory: on hangup
 `switch_core_recovery_untrack(force)` executes
 `delete from recovery where uuid=<session uuid>`
-([`switch_core_sqldb.c:3401`](../../../switch_core_sqldb.c:3401)) **without**
+([`switch_core_sqldb.c:3401`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_sqldb.c:3401)) **without**
 `hostname`/`runtime_uuid`, i.e. on every node. Hanging up the original uuid
 would destroy the receipt the takeover is driven by.
 
@@ -129,7 +129,7 @@ stock FreeSWITCH recovery engine.
 ### 2.1. Core patch: `suppress_bye` in `mod_sofia`
 
 The only core change is in `sofia_on_hangup()`
-([`mod_sofia.c:433`](../../endpoints/mod_sofia/mod_sofia.c:433), reference —
+([`mod_sofia.c:433`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c:433), reference —
 [upstream v1.11.3, line 433](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c#L433)):
 right after `switch_mutex_lock(tech_pvt->sofia_mutex)` and **before** the
 `kick`/BYE/CANCEL/refuse branches:
@@ -166,7 +166,7 @@ Why not the other options (verified on the test bench):
 | sink-redirect (current) | BYE only to `127.0.0.1:9`, no 408, the handle is freed |
 
 This does not cancel the partner leg: `tech_pvt->kick`
-([`mod_sofia.c:482`](../../endpoints/mod_sofia/mod_sofia.c:482)) always runs and
+([`mod_sofia.c:482`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c:482)) always runs and
 tears the partner down via `switch_channel_hangup()`. It is silent only if
 `suppress_bye` is set on the partner in advance (done by
 `ht_purge_suppress_partner()`); then its own `sofia_on_hangup()` redirects the
@@ -182,18 +182,21 @@ deliberate decision; the residual shared-DB risk is covered in §8).
 The node identifier; set in `vars.xml`. Without it `load` logs a CRIT and all
 takeover commands return `-ERR no switchs_uuid on this node`.
 
-### 2.3. `mod_tarantool`: claim columns
+### 2.3. `mod_tarantool`: claim and ESL columns
 
-The `recovery` table must have three columns — they are added declaratively by
-the `<addField>` section in `tarantool.conf.xml`. **All three are mandatory:**
-without any of them the module cannot claim a row, select it by owner, or build
-a report.
+The `recovery` table must have four columns — they are added declaratively by
+the `<addField>` section in `tarantool.conf.xml`. **The first three are
+mandatory for claiming:** without any of them the module cannot claim a row,
+select it by owner, or build a report. `source_local_ip` is required for
+cross-node source `purge` (§6.3): without it migration still works, but the
+source never receives the command to kill its sessions.
 
 | Column | Mandatory | Meaning |
 |---|---|---|
 | `takeover` | yes | claim flag: `1` — claimed and participating in migration; `2` — claimed but not resurrected (no free port), waiting for `takeover retry`; `0`/NULL — not claimed |
 | `switchs_uuid` | yes | **current owner** of the row — the executor node; used for selection (`takeover <switchs_uuid>`) and re-claim protection (`runtime_uuid != ${runtime_uuid}`) |
 | `source_switchs_uuid` | yes | **previous owner**: the claim copies it from `switchs_uuid` before changing the owner. The return address on batch rollback; in templates `{recovery.source_switchs_uuid}` means "the node it was taken from" |
+| `source_local_ip` | for cross-node purge | ESL address of the source node (`$${esl_ip}`, `varchar(64)`): the host the target sends `sessions_purge` to (§5.5.5, §6.3). Populated on the source via `<addField ... in-line="true"/>` |
 
 `switchs_uuid` changes on every claim; `source_switchs_uuid` keeps the previous
 owner (the historical origin is lost after the first takeover).
@@ -207,7 +210,7 @@ by an external process and the `keep` policy becomes meaningless.
 ### 2.5. Port policy
 
 The `local_media_port` from metadata is applied by the core literally
-([`switch_core_media.c:14126`](../../../src/switch_core_media.c:14126)), and
+([`switch_core_media.c:14126`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/src/switch_core_media.c:14126)), and
 the bind uses `SO_REUSEADDR` — a conflict is not diagnosed. The module checks
 and, if needed, replaces the port **in the `local_media_ip` rewrite step**,
 before recovery:
@@ -722,7 +725,7 @@ The full regression is in spec §15.2 (scenarios 1–51).
 The module is derived from FreeSWITCH
 (FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application)
 and uses its API (`switch_core_recovery_*` from
-[`switch_core_sqldb.c`](../../../switch_core_sqldb.c), the `mod_sofia` recovery
+[`switch_core_sqldb.c`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_sqldb.c), the `mod_sofia` recovery
 mechanism, `switch_rtp_request_port()` from
-[`switch_core_port_allocator.c`](../../../switch_core_port_allocator.c), the ESL
+[`switch_core_port_allocator.c`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_port_allocator.c), the ESL
 library from `libs/esl`), but contains no code of other modules.
