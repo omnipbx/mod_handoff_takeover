@@ -59,7 +59,7 @@ After a takeover, a live copy of the session remains in the source node's
 `process_cdr=false` is a stock core key
 ([`SWITCH_PROCESS_CDR_VARIABLE`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/include/switch_types.h#L179)): in
 `switch_core_session_reporting_state()` it sets `do_extra_handlers=0`
-([`switch_core_state_machine.c:876–908`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c#L876)),
+([`switch_core_state_machine.c:876–908`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c#L876-L908)),
 so CDR modules are not invoked for the purged legs and no CDR for the "dead"
 call copy reaches the platform. The `CHANNEL_HANGUP_COMPLETE` event is still
 fired and carries `variable_process_cdr=false` — a platform that builds CDR
@@ -67,7 +67,7 @@ from ESL can filter the record by it.
 
 `force_process_cdr` is not needed here and does not help: it is not a global
 switch but an internal CDR-module key "write the b-leg even when `log-b=false`"
-([`mod_json_cdr.c:455–460`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/event_handlers/mod_json_cdr/mod_json_cdr.c#L455)),
+([`mod_json_cdr.c:455–460`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/event_handlers/mod_json_cdr/mod_json_cdr.c#L455-L460)),
 and it is read **inside** `my_on_reporting()`, which is not called at all when
 `process_cdr=false`. For the same reason `process_cdr=false` does not disable
 the `reporting` hook (`SWITCH_API_REPORTING_HOOK_VARIABLE`,

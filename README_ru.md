@@ -57,7 +57,7 @@ flowchart LR
 `process_cdr=false` — это штатный ключ ядра
 ([`SWITCH_PROCESS_CDR_VARIABLE`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/include/switch_types.h#L179)):
 в `switch_core_session_reporting_state()` он выставляет `do_extra_handlers=0`
-([`switch_core_state_machine.c:876–908`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c#L876)),
+([`switch_core_state_machine.c:876–908`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_state_machine.c#L876-L908)),
 поэтому CDR-модули для погашенных ног не вызываются и на платформу не уходит
 CDR по «мёртвой» копии звонка. Событие `CHANNEL_HANGUP_COMPLETE` при этом
 всё равно фаерится и несёт `variable_process_cdr=false` — по нему платформа
@@ -65,7 +65,7 @@ CDR по «мёртвой» копии звонка. Событие `CHANNEL_HAN
 
 `force_process_cdr` для этого не нужен и не помогает: это не глобальный
 выключатель, а внутренний ключ CDR-модуля «писать ли b-leg при `log-b=false`»
-([`mod_json_cdr.c:455–460`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/event_handlers/mod_json_cdr/mod_json_cdr.c#L455)),
+([`mod_json_cdr.c:455–460`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/event_handlers/mod_json_cdr/mod_json_cdr.c#L455-L460)),
 и читается он **внутри** `my_on_reporting()`, который при `process_cdr=false`
 вообще не вызывается. По той же причине `process_cdr=false` не отключает
 `reporting`-хук (`SWITCH_API_REPORTING_HOOK_VARIABLE`,
