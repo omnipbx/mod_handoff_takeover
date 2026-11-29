@@ -564,6 +564,14 @@ CDR-поле, которого нет в metadata; `<removes>` — разруш�
 
 ### 6.3. Транспорт ESL (перенос с живого источника)
 
+Назначение коннектора — передать узлу-источнику команду **погасить из памяти
+живые копии перенесённых сессий**. Target делает это после успешной переписи
+metadata и до recovery-pass: иначе источник продолжает гнать RTP, а при
+завершении своей копии удаляет `recovery`-строку на всех узлах. Запрос идёт не
+командой `api`, а ESL CUSTOM-событием: модуль на источнике подписан на него
+постоянно (от `load` до `unload`), поэтому target может отправить событие в
+любой момент, не зная заранее, кого выберут источником.
+
 ```xml
 <settings>
   <esl user="" password="ClueCon" port="8021" timeout-ms="3000"/>
@@ -592,6 +600,33 @@ Host не задаётся: берётся из `recovery.source_local_ip`. По
 `switch_core_get_variable`, поэтому channel-переменная `local_media_ip` не
 подойдёт. При пустом `source_local_ip` (старые строки или не выполнена
 миграция таблицы) purge источника пропускается с WARNING.
+
+#### 6.3.1. Событие `handoff_takeover::sessions_purge`
+
+Событие формирует ESL-коннектор target (`ht_esl_event()` в `ht_esl.c`):
+`esl_event_create_subclass(ESL_EVENT_CUSTOM, "handoff_takeover::sessions_purge")`
++ `esl_sendevent()`. Источник принимает его через
+`switch_event_bind_removable()` (класс `SWITCH_EVENT_CUSTOM`, подкласс
+`handoff_takeover::sessions_purge`), обработчик — `ht_on_sessions_purge()` в
+`ht_purge.c`; подписка живёт от `load` до `unload`.
+
+| Заголовок | Обязателен | Смысл |
+|---|---|---|
+| `target` | да | `$${switchs_uuid}` узла-исполнителя; `target == self` → событие игнорируется |
+| `source` | да | `$${switchs_uuid}` узла-источника; должен совпасть с локальным, иначе событие игнорируется (DEBUG) |
+| `uuids` | да | csv uuid сессий, которые надо погасить; пустой → событие игнорируется |
+
+Обработка: двухфазный `ht_uuid_kill_list()` в отдельном detached-потоке
+(сначала пометить все цели и их партнёров `suppress_bye`/`process_cdr=false`,
+затем погасить), чтобы не блокировать доставку событий. Итог пишется в лог:
+NOTICE `sessions_purge from <target>: requested=… purged=… result=Ok` или
+WARNING при таймауте/ошибке.
+
+Подписка для внешнего наблюдателя (ESL):
+
+```
+event plain CUSTOM handoff_takeover::sessions_purge
+```
 
 Требования: `event_socket` слушает на management-адресе, доступном с
 target; ACL/пароль обязательны (иначе возможно несанкционированное

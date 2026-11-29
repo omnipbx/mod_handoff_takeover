@@ -573,6 +573,15 @@ Limits (`mod_handoff_takeover.h`): `HT_SQL_MAX_IN_UUIDS 1000`,
 
 ### 6.3. ESL transport (migration from a live source)
 
+The connector's purpose is to hand the source node a command to **purge the
+live copies of migrated sessions from memory**. The target does this after a
+successful metadata rewrite and before the recovery pass: otherwise the source
+keeps sending RTP and, when its copy terminates, deletes the `recovery` row on
+every node. The request is not an `api` command but an ESL CUSTOM event: the
+module on the source subscribes to it permanently (from `load` to `unload`), so
+the target can send the event at any moment without knowing in advance which
+node will be chosen as the source.
+
 ```xml
 <settings>
   <esl user="" password="ClueCon" port="8021" timeout-ms="3000"/>
@@ -601,6 +610,34 @@ field is populated on the source node by `mod_tarantool`:
 `switch_core_get_variable`, so the channel variable `local_media_ip` will not
 work. If `source_local_ip` is empty (old rows or the table migration was not
 performed), the source purge is skipped with a WARNING.
+
+#### 6.3.1. `handoff_takeover::sessions_purge` event
+
+The event is produced by the target's ESL connector (`ht_esl_event()` in
+`ht_esl.c`):
+`esl_event_create_subclass(ESL_EVENT_CUSTOM, "handoff_takeover::sessions_purge")`
++ `esl_sendevent()`. The source receives it via `switch_event_bind_removable()`
+(class `SWITCH_EVENT_CUSTOM`, subclass `handoff_takeover::sessions_purge`); the
+handler is `ht_on_sessions_purge()` in `ht_purge.c`; the subscription lives
+from `load` to `unload`.
+
+| Header | Mandatory | Meaning |
+|---|---|---|
+| `target` | yes | `$${switchs_uuid}` of the executor node; `target == self` → the event is ignored |
+| `source` | yes | `$${switchs_uuid}` of the source node; must match the local one, otherwise the event is ignored (DEBUG) |
+| `uuids` | yes | csv of session uuids to purge; empty → the event is ignored |
+
+Processing: a two-phase `ht_uuid_kill_list()` in a separate detached thread
+(first mark all targets and their partners `suppress_bye`/`process_cdr=false`,
+then kill), so that event delivery is not blocked. The result is logged:
+NOTICE `sessions_purge from <target>: requested=… purged=… result=Ok`, or
+WARNING on timeout/error.
+
+Subscription for an external observer (ESL):
+
+```
+event plain CUSTOM handoff_takeover::sessions_purge
+```
 
 Requirements: `event_socket` listens on a management address reachable from the
 target; ACL/password are mandatory (otherwise unauthorized session teardown is
