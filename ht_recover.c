@@ -1,0 +1,1266 @@
+/*
+ * FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application
+ * Copyright (C) 2005-2026, Anthony Minessale II <anthm@freeswitch.org>
+ *
+ * Version: MPL 2.0
+ *
+ * The contents of this file are subject to the Mozilla Public License Version
+ * 1.1 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ * http://www.mozilla.org/MPL/
+ *
+ * Software distributed under the License is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+ * for the specific language governing rights and limitations under the
+ * License.
+ *
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * ht_recover.c -- per-profile takeover executor (spec v2 7, 8.1, 10)
+ *
+ * Metadata rewrite order (spec v2 7.8.9):
+ *   1. sip_invite_record_route check (7.6) -- before any write;
+ *   2. builtin media fields (7.2): local_media_ip, advertised_media_ip;
+ *   3. <variables> in document order;
+ *   4. <adds> in document order;
+ *   5. <removes> in document order.
+ *
+ * The rule block is selected by (recovery.profile_name COLUMN, <direction>
+ * from metadata) -- spec v2 7.8.2. Values are handled in PLAIN text: a stored
+ * value is URL-decoded before matching and the result is URL-encoded before
+ * it is written back when url-encode="true" (spec v2 7.8.6).
+ *
+ * The core reads the media variables in switch_core_media_recover_session()
+ * and regenerates the SDP from them; the metadata is a URL-encoded
+ * serialization that the core decodes on restore
+ * (src/switch_core_session.c:2254-2259).
+ */
+
+#include "mod_handoff_takeover.h"
+#include "ht_config.h"
+#include "ht_template.h"
+#include "ht_recover.h"
+#include "ht_recovery_recover.h"
+#include "ht_ports.h"
+#include "ht_esl.h"
+
+/* URL encoding may grow a value up to three times (spec v2 7.8.6). */
+#define HT_ENCODED_MAX_LEN (HT_VALUE_MAX_LEN * 3 + 8)
+
+/*
+ * Metadata variables used to locate the peer leg, in priority order
+ * (spec v2 6.6). Not used by the media rewrite; kept for the single-call
+ * path, the quota selection and the verification.
+ */
+/* ------------------------------------------------------------------ */
+/* Comma-separated uuid lists for events (spec v2 11.2)               */
+/* ------------------------------------------------------------------ */
+
+void ht_uuid_csv_add(ht_uuid_csv_t *csv, const char *uuid)
+{
+	size_t need;
+	int r;
+
+	if (!csv || zstr(uuid)) {
+		return;
+	}
+
+	need = strlen(uuid) + 2;	/* separator + NUL */
+
+	if (csv->len + need > csv->cap) {
+		size_t cap = csv->cap ? csv->cap * 2 : 4096;
+		char *tmp;
+
+		while (cap < csv->len + need) {
+			cap *= 2;
+		}
+
+		tmp = realloc(csv->buf, cap);
+
+		if (!tmp) {
+			return;
+		}
+
+		csv->buf = tmp;
+		csv->cap = cap;
+	}
+
+	r = switch_snprintf(csv->buf + csv->len, csv->cap - csv->len, "%s%s",
+						csv->n ? "," : "", uuid);
+
+	if (r > 0) {
+		csv->len += (size_t) r;
+		csv->n++;
+	}
+}
+
+void ht_uuid_csv_free(ht_uuid_csv_t *csv)
+{
+	if (!csv) {
+		return;
+	}
+
+	free(csv->buf);
+	memset(csv, 0, sizeof(*csv));
+}
+
+const char *const ht_peer_var_names[] = {
+	"signal_bond",
+	"bridge_uuid",
+	"bridge_to",
+	"last_bridge_to",
+	"originator",
+	"originating_leg_uuid",
+	NULL
+};
+
+struct ht_row {
+	char uuid[HT_UUID_LEN];
+	char hostname[HT_HOSTNAME_LEN];
+	char runtime_uuid[HT_UUID_LEN];
+	char technology[32];
+	char takeover[8];
+	char switchs_uuid[64];
+	char source_switchs_uuid[64];
+	char source_local_ip[64];	/* ESL host of the source node */
+	char *meta;
+	switch_bool_t alive;
+};
+
+struct ht_rows {
+	int n;
+	struct ht_row *rows;
+	const ht_uuid_filter_t *filter;	/* optional uuid scope (spec v2 8.2) */
+};
+
+/* Once-per-pass diagnostics for (profile, direction) pairs (spec v2 7.8.2). */
+struct ht_pass_seen {
+	int n;
+	char keys[HT_MAX_PROFILES][HT_PROFILE_LEN + HT_DIRECTION_LEN + 8];
+};
+
+static switch_bool_t ht_pass_first(struct ht_pass_seen *seen, const char *key)
+{
+	int i;
+
+	if (!seen || zstr(key)) {
+		return SWITCH_TRUE;
+	}
+
+	for (i = 0; i < seen->n; i++) {
+		if (!strcmp(seen->keys[i], key)) {
+			return SWITCH_FALSE;
+		}
+	}
+
+	if (seen->n >= HT_MAX_PROFILES) {
+		return SWITCH_FALSE;
+	}
+
+	switch_copy_string(seen->keys[seen->n++], key, sizeof(seen->keys[0]));
+
+	return SWITCH_TRUE;
+}
+
+static int ht_collect_rows_cb(void *pArg, int argc, char **argv, char **columnNames)
+{
+	struct ht_rows *rs = (struct ht_rows *) pArg;
+
+	if (rs->n >= HT_MAX_ROWS) {
+		return 0;
+	}
+
+	if (argc < 9 || zstr(argv[0])) {
+		return 0;
+	}
+
+	/*
+	 * A scoped command (<uuid>, <uuid> <profile>, quota) must not touch
+	 * claimed rows that belong to another run: the filter keeps the
+	 * metadata rewrite, the recovery pass, the recovery-row DELETE and the
+	 * channels/calls cleanup inside the requested set (spec v2 6.2, 10).
+	 */
+	if (!ht_uuid_filter_match(rs->filter, argv[0])) {
+		return 0;
+	}
+
+	switch_copy_string(rs->rows[rs->n].uuid, argv[0], HT_UUID_LEN);
+	switch_copy_string(rs->rows[rs->n].hostname, switch_str_nil(argv[1]), HT_HOSTNAME_LEN);
+	rs->rows[rs->n].meta = strdup(switch_str_nil(argv[2]));
+	switch_copy_string(rs->rows[rs->n].runtime_uuid, switch_str_nil(argv[3]), HT_UUID_LEN);
+	switch_copy_string(rs->rows[rs->n].technology, switch_str_nil(argv[4]), sizeof(rs->rows[rs->n].technology));
+	switch_copy_string(rs->rows[rs->n].takeover, switch_str_nil(argv[5]), sizeof(rs->rows[rs->n].takeover));
+	switch_copy_string(rs->rows[rs->n].switchs_uuid, switch_str_nil(argv[6]), sizeof(rs->rows[rs->n].switchs_uuid));
+	switch_copy_string(rs->rows[rs->n].source_switchs_uuid, switch_str_nil(argv[7]),
+					   sizeof(rs->rows[rs->n].source_switchs_uuid));
+	switch_copy_string(rs->rows[rs->n].source_local_ip, switch_str_nil(argv[8]),
+					   sizeof(rs->rows[rs->n].source_local_ip));
+	rs->rows[rs->n].alive = SWITCH_FALSE;
+	rs->n++;
+
+	return 0;
+}
+
+/*
+ * Runtime profile values: JSON API sofia.status.info (spec v2 7.7).
+ * Returns SWITCH_STATUS_SUCCESS only when RTP-IP is known.
+ */
+static switch_status_t ht_profile_media(const char *profile,
+										char *rtp_ip, switch_size_t rtp_len,
+										char *adv_ip, switch_size_t adv_len)
+{
+	cJSON *req = NULL;
+	cJSON *rep = NULL;
+	cJSON *profiles, *prof, *info, *item;
+	switch_status_t status = SWITCH_STATUS_FALSE;
+
+	rtp_ip[0] = '\0';
+	adv_ip[0] = '\0';
+
+	if (!(req = cJSON_CreateObject())) {
+		return SWITCH_STATUS_MEMERR;
+	}
+
+	cJSON_AddStringToObject(req, "command", "sofia.status.info");
+	cJSON_AddItemToObject(req, "data", cJSON_CreateObject());
+
+	if (switch_json_api_execute(req, NULL, &rep) == SWITCH_STATUS_SUCCESS && rep) {
+		profiles = cJSON_GetObjectItemCaseSensitive(rep, "profiles");
+		prof = profiles ? cJSON_GetObjectItemCaseSensitive(profiles, profile) : NULL;
+		info = prof ? cJSON_GetObjectItemCaseSensitive(prof, "info") : NULL;
+
+		if (info) {
+			item = cJSON_GetObjectItemCaseSensitive(info, "rtp-ip");
+
+			if (item && cJSON_IsArray(item) && cJSON_GetArraySize(item) > 0) {
+				item = cJSON_GetArrayItem(item, 0);
+
+				if (item && cJSON_IsString(item) && !zstr(item->valuestring)) {
+					switch_copy_string(rtp_ip, item->valuestring, rtp_len);
+				}
+			}
+
+			item = cJSON_GetObjectItemCaseSensitive(info, "ext-rtp-ip");
+
+			if (item && cJSON_IsString(item) && !zstr(item->valuestring)) {
+				switch_copy_string(adv_ip, item->valuestring, adv_len);
+			}
+
+			if (!zstr(rtp_ip)) {
+				status = SWITCH_STATUS_SUCCESS;
+			}
+		}
+	}
+
+	if (rep) {
+		cJSON_Delete(rep);
+	}
+	cJSON_Delete(req);
+
+	return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Plain <-> stored value helpers (spec v2 7.8.6)                     */
+/* ------------------------------------------------------------------ */
+
+static char *ht_plain_dup(const char *stored, switch_bool_t decode)
+{
+	char *d = strdup(stored ? stored : "");
+
+	if (d && decode) {
+		switch_url_decode(d);
+	}
+
+	return d;
+}
+
+static char *ht_encoded_dup(const char *plain)
+{
+	size_t need = strlen(plain) * 3 + 1;
+	char *buf = malloc(need);
+
+	if (!buf) {
+		return NULL;
+	}
+
+	if (!switch_url_encode(plain, buf, need)) {
+		free(buf);
+		return NULL;
+	}
+
+	return buf;
+}
+
+static switch_status_t ht_meta_set(switch_xml_t variables, const char *name, const char *value)
+{
+	switch_xml_t x = switch_xml_child(variables, name);
+
+	if (!x) {
+		x = switch_xml_add_child_d(variables, name, 0);
+	}
+
+	if (!x || !switch_xml_set_txt_d(x, value)) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Template lookup: {variables.NAME} -> PLAIN value                   */
+/* ------------------------------------------------------------------ */
+
+struct ht_var_ctx {
+	switch_xml_t variables;
+	char *owned[HT_TPL_MAX_PARTS + 4];
+	int n_owned;
+};
+
+static const char *ht_var_lookup(void *ctx, const char *name)
+{
+	struct ht_var_ctx *vc = (struct ht_var_ctx *) ctx;
+	switch_xml_t x;
+	const char *txt;
+	char *dup;
+
+	if (!vc || !vc->variables) {
+		return NULL;
+	}
+
+	if (!(x = switch_xml_child(vc->variables, name))) {
+		return NULL;
+	}
+
+	txt = switch_xml_txt(x);
+
+	if (!txt) {
+		return NULL;
+	}
+
+	if (!(dup = ht_plain_dup(txt, SWITCH_TRUE))) {
+		return NULL;
+	}
+
+	if (vc->n_owned >= (int) (sizeof(vc->owned) / sizeof(vc->owned[0]))) {
+		free(dup);
+		return NULL;
+	}
+
+	vc->owned[vc->n_owned++] = dup;
+
+	return dup;
+}
+
+static void ht_var_ctx_free(struct ht_var_ctx *vc)
+{
+	int i;
+
+	for (i = 0; i < vc->n_owned; i++) {
+		switch_safe_free(vc->owned[i]);
+	}
+
+	vc->n_owned = 0;
+}
+
+static void ht_debug_keep(const char *uuid, const char *profile, const char *direction,
+						  const char *var, const char *reason, const char *old)
+{
+	HT_DEBUG(
+					  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s "
+					  "action=keep reason=%s old=\"%s\"\n",
+					  uuid, profile, direction, var, reason, old ? old : "");
+}
+
+static void ht_log_rule(const char *uuid, const char *profile, const char *direction,
+						const char *var, const char *action,
+						const char *old_plain, const char *stored,
+						const char *new_plain, const char *write_value,
+						switch_bool_t url_encode, const ht_rule_t *rule)
+{
+	if (url_encode) {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s action=%s "
+						  "mode=%s old=\"%s\" stored=\"%s\" new=\"%s\" write=\"%s\" "
+						  "rule={regexp=\"%s\", value=\"%s\"}\n",
+						  uuid, profile, direction, var, action,
+						  rule->regexp ? "regexp" : "plain",
+						  old_plain ? old_plain : "", stored ? stored : "",
+						  new_plain ? new_plain : "", write_value ? write_value : "",
+						  rule->regexp ? rule->regexp : "",
+						  rule->value_text ? rule->value_text : "");
+	} else {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s action=%s "
+						  "mode=%s old=\"%s\" new=\"%s\" "
+						  "rule={regexp=\"%s\", value=\"%s\"}\n",
+						  uuid, profile, direction, var, action,
+						  rule->regexp ? "regexp" : "plain",
+						  old_plain ? old_plain : "",
+						  new_plain ? new_plain : "",
+						  rule->regexp ? rule->regexp : "",
+						  rule->value_text ? rule->value_text : "");
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* <variables>                                                        */
+/* ------------------------------------------------------------------ */
+
+static void ht_apply_set_rule(switch_xml_t variables, const ht_rule_t *rule,
+							  const ht_recovery_ctx_t *rctx,
+							  const char *uuid, const char *profile, const char *direction)
+{
+	switch_xml_t x = switch_xml_child(variables, rule->name);
+	const char *stored;
+	char *old_plain = NULL;
+	char *write_dup = NULL;
+	const char *write_value;
+	char expanded[HT_VALUE_MAX_LEN + 1];
+	char new_plain[HT_VALUE_MAX_LEN + 1];
+	char tpl_err[256];
+	struct ht_var_ctx vc;
+	switch_status_t st;
+	const char *action = "set";
+
+	if (!x) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "absent", "");
+		return;
+	}
+
+	stored = switch_xml_txt(x);
+
+	if (!stored) {
+		stored = "";
+	}
+
+	if (!(old_plain = ht_plain_dup(stored, rule->url_encode))) {
+		return;
+	}
+
+	memset(&vc, 0, sizeof(vc));
+	vc.variables = variables;
+
+	st = ht_template_expand(&rule->tpl, ht_var_lookup, &vc, NULL, (void *) rctx,
+							expanded, sizeof(expanded), tpl_err, sizeof(tpl_err));
+
+	ht_var_ctx_free(&vc);
+
+	if (st == SWITCH_STATUS_NOTFOUND) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "no-match", old_plain);
+		free(old_plain);
+		return;
+	}
+
+	if (st != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: uuid=%s var=%s template error: %s\n",
+						  uuid, rule->name, tpl_err);
+		free(old_plain);
+		return;
+	}
+
+	if (rule->regexp) {
+		switch_regex_t *re = NULL;
+		switch_regex_match_t *md = NULL;
+		int mc = switch_regex_perform(old_plain, rule->regexp, &re, &md);
+
+		if (mc <= 0) {
+			switch_regex_match_safe_free(md);
+			switch_regex_safe_free(re);
+			ht_debug_keep(uuid, profile, direction, rule->name, "no-match", old_plain);
+			free(old_plain);
+			return;
+		}
+
+		switch_perform_substitution(md, expanded, new_plain, sizeof(new_plain));
+
+		switch_regex_match_safe_free(md);
+		switch_regex_safe_free(re);
+
+		action = "regexp";
+	} else {
+		switch_copy_string(new_plain, expanded, sizeof(new_plain));
+	}
+
+	if (!strcmp(new_plain, old_plain)) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "no-change", old_plain);
+		free(old_plain);
+		return;
+	}
+
+	if (rule->url_encode) {
+		write_dup = ht_encoded_dup(new_plain);
+		write_value = write_dup ? write_dup : new_plain;
+	} else {
+		write_value = new_plain;
+	}
+
+	/* log before writing: the final value is known, `stored` is still valid */
+	ht_log_rule(uuid, profile, direction, rule->name, action,
+				old_plain, stored, new_plain, write_value, rule->url_encode, rule);
+
+	if (ht_meta_set(variables, rule->name, write_value) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: uuid=%s var=%s: cannot set metadata value\n",
+						  uuid, rule->name);
+	}
+
+	switch_safe_free(write_dup);
+	free(old_plain);
+}
+
+/* ------------------------------------------------------------------ */
+/* <adds>                                                             */
+/* ------------------------------------------------------------------ */
+
+static void ht_apply_add_rule(switch_xml_t variables, const ht_rule_t *rule,
+							  const ht_recovery_ctx_t *rctx,
+							  const char *uuid, const char *profile, const char *direction)
+{
+	char *write_dup = NULL;
+	const char *write_value;
+	char expanded[HT_VALUE_MAX_LEN + 1];
+	char tpl_err[256];
+	struct ht_var_ctx vc;
+	switch_status_t st;
+
+	if (switch_xml_child(variables, rule->name)) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "exists", "");
+		return;
+	}
+
+	memset(&vc, 0, sizeof(vc));
+	vc.variables = variables;
+
+	st = ht_template_expand(&rule->tpl, ht_var_lookup, &vc, NULL, (void *) rctx,
+							expanded, sizeof(expanded), tpl_err, sizeof(tpl_err));
+
+	ht_var_ctx_free(&vc);
+
+	if (st == SWITCH_STATUS_NOTFOUND) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "no-match", "");
+		return;
+	}
+
+	if (st != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: uuid=%s add %s: template error: %s\n",
+						  uuid, rule->name, tpl_err);
+		return;
+	}
+
+	if (rule->url_encode) {
+		write_dup = ht_encoded_dup(expanded);
+		write_value = write_dup ? write_dup : expanded;
+	} else {
+		write_value = expanded;
+	}
+
+	ht_log_rule(uuid, profile, direction, rule->name, "add",
+				"", "", expanded, write_value, rule->url_encode, rule);
+
+	if (ht_meta_set(variables, rule->name, write_value) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: uuid=%s add %s: cannot set metadata value\n",
+						  uuid, rule->name);
+	}
+
+	switch_safe_free(write_dup);
+}
+
+/* ------------------------------------------------------------------ */
+/* <removes>                                                          */
+/* ------------------------------------------------------------------ */
+
+static void ht_apply_remove_rule(switch_xml_t variables, const ht_rule_t *rule,
+								 const ht_recovery_ctx_t *rctx,
+								 const char *uuid, const char *profile, const char *direction)
+{
+	switch_xml_t x = switch_xml_child(variables, rule->name);
+	const char *stored;
+	char *old_plain = NULL;
+	char expanded[HT_VALUE_MAX_LEN + 1];
+	char target[HT_VALUE_MAX_LEN + 1];
+	char tpl_err[256];
+	struct ht_var_ctx vc;
+	switch_status_t st;
+
+	if (!x) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "absent", "");
+		return;
+	}
+
+	stored = switch_xml_txt(x);
+
+	if (!stored) {
+		stored = "";
+	}
+
+	if (!(old_plain = ht_plain_dup(stored, rule->url_encode))) {
+		return;
+	}
+
+	if (rule->remove_always) {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s "
+						  "action=remove mode=always old=\"%s\" stored=\"%s\"\n",
+						  uuid, profile, direction, rule->name, old_plain, stored);
+		switch_xml_remove(x);
+		free(old_plain);
+		return;
+	}
+
+	memset(&vc, 0, sizeof(vc));
+	vc.variables = variables;
+
+	st = ht_template_expand(&rule->tpl, ht_var_lookup, &vc, NULL, (void *) rctx,
+							expanded, sizeof(expanded), tpl_err, sizeof(tpl_err));
+
+	ht_var_ctx_free(&vc);
+
+	if (st == SWITCH_STATUS_NOTFOUND) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "no-match", old_plain);
+		free(old_plain);
+		return;
+	}
+
+	if (st != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: uuid=%s remove %s: template error: %s\n",
+						  uuid, rule->name, tpl_err);
+		free(old_plain);
+		return;
+	}
+
+	if (rule->regexp) {
+		switch_regex_t *re = NULL;
+		switch_regex_match_t *md = NULL;
+		int mc = switch_regex_perform(old_plain, rule->regexp, &re, &md);
+
+		if (mc <= 0) {
+			switch_regex_match_safe_free(md);
+			switch_regex_safe_free(re);
+			ht_debug_keep(uuid, profile, direction, rule->name, "no-match", old_plain);
+			free(old_plain);
+			return;
+		}
+
+		switch_perform_substitution(md, expanded, target, sizeof(target));
+
+		switch_regex_match_safe_free(md);
+		switch_regex_safe_free(re);
+	} else {
+		switch_copy_string(target, expanded, sizeof(target));
+	}
+
+	if (!strcmp(target, old_plain)) {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s "
+						  "action=remove mode=cmp old=\"%s\" stored=\"%s\"\n",
+						  uuid, profile, direction, rule->name, old_plain, stored);
+		switch_xml_remove(x);
+	} else {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s "
+						  "action=keep reason=target!=old old=\"%s\" target=\"%s\"\n",
+						  uuid, profile, direction, rule->name, old_plain, target);
+	}
+
+	free(old_plain);
+}
+
+/*
+ * Rewrites recovery.metadata before the recovery pass.
+ *
+ * `profile_column` is recovery.profile_name (the SQL column); `direction`
+ * is read from <variables><direction>. Rules are looked up by the pair
+ * (spec v2 7.8.2). Rejected rows (spec v2 7.6): sip_invite_record_route
+ * present -- the recovery-INVITE would follow a Route set pointing at the
+ * source node.
+ */
+/* meta is char *: switch_xml_parse_str_dup() takes a non-const buffer */
+static switch_status_t ht_rewrite_metadata(char *meta,
+										   const char *profile_column,
+										   const ht_config_t *cfg,
+										   const ht_recovery_ctx_t *rctx,
+										   struct ht_pass_seen *seen,
+										   ht_ports_t *ports, switch_bool_t *deferred,
+										   const char *rtp_ip, const char *adv_ip,
+										   char **out, const char **reason)
+{
+	switch_xml_t cdr = NULL, variables = NULL, x = NULL;
+	char *xml_text = NULL;
+	const char *lip, *lport, *vport, *direction, *meta_profile, *old_adv;
+	const ht_profile_rules_t *rules = NULL;
+	const ht_rule_t *r;
+	switch_bool_t mux;
+	char port_buf[16];
+	int port_val, new_port;
+
+	*out = NULL;
+
+	if (!(cdr = switch_xml_parse_str_dup(meta))) {
+		*reason = "metadata XML parse error";
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (!(variables = switch_xml_child(cdr, "variables"))) {
+		*reason = "metadata has no <variables>";
+		goto fail;
+	}
+
+	lip = switch_xml_txt(switch_xml_child(variables, "local_media_ip"));
+	lport = switch_xml_txt(switch_xml_child(variables, "local_media_port"));
+
+	if (zstr(lip) || zstr(lport)) {
+		*reason = "metadata lacks local_media_ip/local_media_port";
+		goto fail;
+	}
+
+	x = switch_xml_child(variables, "sip_invite_record_route");
+
+	if (x && !zstr(switch_xml_txt(x))) {
+		*reason = "sip_invite_record_route is set (proxy in the signaling path)";
+		goto fail;
+	}
+
+	direction = switch_xml_txt(switch_xml_child(variables, "direction"));
+
+	/*
+	 * Spec v2 7.8.2: recovery.profile_name (column) vs recovery_profile_name
+	 * (metadata). A mismatch means the recovery-INVITE will go to the
+	 * metadata profile while the rules were selected by the column.
+	 */
+	meta_profile = switch_xml_txt(switch_xml_child(variables, "recovery_profile_name"));
+
+	if (!zstr(meta_profile) && !zstr(profile_column) && strcmp(meta_profile, profile_column)) {
+		char key[HT_PROFILE_LEN + HT_PROFILE_LEN + 8];
+
+		switch_snprintf(key, sizeof(key), "W/%s/%s", profile_column, meta_profile);
+
+		if (ht_pass_first(seen, key)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: recovery.profile_name='%s' but metadata "
+							  "recovery_profile_name='%s'; rules are selected by the column\n",
+							  profile_column, meta_profile);
+		}
+	}
+
+	/* 2. builtin media rewrite (spec v2 7.2) -- always, before the rules */
+	old_adv = switch_xml_txt(switch_xml_child(variables, "advertised_media_ip"));
+
+	HT_DEBUG(
+					  "handoff_takeover: uuid=%s profile=%s dir=%s var=local_media_ip "
+					  "action=builtin old=\"%s\" new=\"%s\"\n",
+					  rctx->uuid, profile_column, zstr(direction) ? "(none)" : direction, lip, rtp_ip);
+
+	HT_DEBUG(
+					  "handoff_takeover: uuid=%s profile=%s dir=%s var=advertised_media_ip "
+					  "action=builtin old=\"%s\" new=\"%s\"\n",
+					  rctx->uuid, profile_column, zstr(direction) ? "(none)" : direction,
+					  switch_str_nil(old_adv), adv_ip);
+
+	if (!(x = switch_xml_child(variables, "local_media_ip")) || !switch_xml_set_txt_d(x, rtp_ip)) {
+		*reason = "cannot set local_media_ip";
+		goto fail;
+	}
+
+	if (!(x = switch_xml_child(variables, "advertised_media_ip"))) {
+		x = switch_xml_add_child_d(variables, "advertised_media_ip", 0);
+	}
+
+	if (!x || !switch_xml_set_txt_d(x, adv_ip)) {
+		*reason = "cannot set advertised_media_ip";
+		goto fail;
+	}
+
+	/*
+	 * 2b. RTP port policy (spec v2 7.4.3): audio always, video when present.
+	 * rtcp_mux is the state of THIS leg; the partner is not consulted
+	 * (spec v2 7.4.6). A row without a port is deferred (takeover = 2) by
+	 * the caller instead of being restored on a port that does not exist.
+	 */
+	mux = switch_true(switch_xml_txt(switch_xml_child(variables, "rtcp_mux")));
+	port_val = atoi(lport);
+	new_port = port_val;
+
+	if (ports && ht_ports_choose(ports, rtp_ip, port_val, mux, rctx->uuid, &new_port) != SWITCH_STATUS_SUCCESS) {
+		if (deferred) {
+			*deferred = SWITCH_TRUE;
+		}
+		*reason = "no RTP ports available";
+		goto fail;
+	}
+
+	if (new_port > 0) {
+		switch_snprintf(port_buf, sizeof(port_buf), "%d", new_port);
+
+		if (!(x = switch_xml_child(variables, "local_media_port")) ||
+			!switch_xml_set_txt_d(x, port_buf)) {
+			*reason = "cannot set local_media_port";
+			goto fail;
+		}
+	}
+
+	vport = switch_xml_txt(switch_xml_child(variables, "local_video_port"));
+
+	if (!zstr(vport) && atoi(vport) > 0) {
+		port_val = atoi(vport);
+		new_port = port_val;
+
+		if (ports && ht_ports_choose(ports, rtp_ip, port_val, mux, rctx->uuid, &new_port) != SWITCH_STATUS_SUCCESS) {
+			if (deferred) {
+				*deferred = SWITCH_TRUE;
+			}
+			*reason = "no RTP ports available (video)";
+			goto fail;
+		}
+
+		switch_snprintf(port_buf, sizeof(port_buf), "%d", new_port);
+
+		if (!(x = switch_xml_child(variables, "local_video_port")) ||
+			!switch_xml_set_txt_d(x, port_buf)) {
+			*reason = "cannot set local_video_port";
+			goto fail;
+		}
+	}
+
+	/* 3. configured rules: selected by (column profile, metadata direction) */
+	if (zstr(direction)) {
+		char key[HT_PROFILE_LEN + 8];
+
+		switch_snprintf(key, sizeof(key), "N/%s", profile_column);
+
+		if (ht_pass_first(seen, key)) {
+			HT_DEBUG(
+							  "handoff_takeover: profile=%s: metadata has no <direction>, "
+							  "variable rules are not applied\n", profile_column);
+		}
+	} else if (!(rules = ht_config_find(cfg, profile_column, direction))) {
+		char key[HT_PROFILE_LEN + HT_DIRECTION_LEN + 8];
+
+		switch_snprintf(key, sizeof(key), "M/%s/%s", profile_column, direction);
+
+		if (ht_pass_first(seen, key)) {
+			HT_DEBUG(
+							  "handoff_takeover: profile=%s dir=%s: no matching <profile> "
+							  "block, variable rules are not applied\n", profile_column, direction);
+		}
+	} else {
+		for (r = rules->vars; r; r = r->next) {
+			ht_apply_set_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
+		}
+
+		for (r = rules->adds; r; r = r->next) {
+			ht_apply_add_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
+		}
+
+		for (r = rules->removes; r; r = r->next) {
+			ht_apply_remove_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
+		}
+	}
+
+	if (!(xml_text = switch_xml_toxml_nolock(cdr, SWITCH_FALSE))) {
+		*reason = "metadata serialize error";
+		goto fail;
+	}
+
+	switch_xml_free(cdr);
+	*out = xml_text;
+
+	return SWITCH_STATUS_SUCCESS;
+
+  fail:
+	switch_xml_free(cdr);
+	return SWITCH_STATUS_FALSE;
+}
+
+static void ht_cleanup_source_rows(switch_cache_db_handle_t *db, const char *uuid, const char *hostname)
+{
+	char *sql;
+
+	/* spec v2 10: the core addresses its own UPDATE/DELETE by uuid only,
+	 * so the source rows must be removed by (uuid, hostname). */
+	sql = switch_mprintf("delete from channels where uuid='%q' and hostname='%q'", uuid, hostname);
+	if (sql) {
+		switch_cache_db_execute_sql(db, sql, NULL);
+		switch_safe_free(sql);
+	}
+
+	sql = switch_mprintf("delete from calls where (caller_uuid='%q' or callee_uuid='%q') and hostname='%q'",
+						 uuid, uuid, hostname);
+	if (sql) {
+		switch_cache_db_execute_sql(db, sql, NULL);
+		switch_safe_free(sql);
+	}
+}
+
+/*
+ * Ask the source node to drop its live copies of the moved sessions
+ * (spec v2 11.2). Without it the source keeps relaying RTP and its hangup
+ * deletes the recovery row for EVERY node. Best effort: a timeout does not
+ * stop the transfer, because the normal failure case is a dead source.
+ */
+static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
+								   const char *source_uuid, const char *csv)
+{
+	ht_esl_cfg_t ecfg;
+	ht_esl_result_t res;
+	switch_status_t status;
+
+	if (zstr(host) || zstr(csv)) {
+		return;
+	}
+
+	memset(&ecfg, 0, sizeof(ecfg));
+
+	if (cfg) {
+		switch_copy_string(ecfg.user, cfg->esl_user, sizeof(ecfg.user));
+		switch_copy_string(ecfg.password, cfg->esl_password, sizeof(ecfg.password));
+		ecfg.port = cfg->esl_port;
+		ecfg.timeout_ms = cfg->esl_timeout_ms;
+	}
+
+	if (ecfg.port == 0) {
+		ecfg.port = 8021;
+	}
+
+	if (ecfg.timeout_ms <= 0) {
+		ecfg.timeout_ms = 3000;
+	}
+
+	if (zstr(ecfg.password)) {
+		switch_copy_string(ecfg.password, "ClueCon", sizeof(ecfg.password));
+	}
+
+	status = ht_esl_sessions_purge(host, &ecfg, source_uuid, ht_globals.switchs_uuid, csv, &res);
+
+	HT_DEBUG("handoff_takeover: switchs_uuid=%s source=%s:%d result=%s\n",
+			 switch_str_nil(source_uuid), host, (int) ecfg.port,
+			 status == SWITCH_STATUS_SUCCESS ? "Ok" : "Failed");
+
+	if (status == SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+						  "handoff_takeover: sessions_purge sent to %s:%d: %s\n",
+						  host, (int) ecfg.port, csv);
+	} else {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: sessions_purge to %s:%d failed (%s); "
+						  "the source keeps its sessions, continuing\n",
+						  host, (int) ecfg.port, switch_str_nil(res.error));
+	}
+}
+
+switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filter_t *filter,
+								   int *recovered, int *verified, int *cleaned,
+								   ht_uuid_csv_t *ok, ht_uuid_csv_t *fail,
+								   switch_stream_handle_t *stream)
+{
+	switch_cache_db_handle_t *db = NULL;
+	struct ht_rows *rs = NULL;
+	const ht_config_t *cfg = NULL;
+	struct ht_pass_seen seen;
+	char *sql = NULL;
+	char *errmsg = NULL;
+	char rtp_ip[64] = "";
+	char adv_ip[64] = "";
+	const char *my = ht_globals.switchs_uuid;
+	ht_ports_t *ports = NULL;
+	ht_ports_stats_t pstats;
+	ht_uuid_csv_t purge_csv = { 0 };
+	int i, rewritten = 0, skipped = 0, deferred_n = 0;
+
+	*recovered = 0;
+	*verified = 0;
+
+	if (cleaned) {
+		*cleaned = 0;
+	}
+
+	if (zstr(profile_name) || zstr(my)) {
+		HT_WRITE(stream, "-ERR no switchs_uuid on this node\n");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (ht_profile_media(profile_name, rtp_ip, sizeof(rtp_ip), adv_ip, sizeof(adv_ip)) != SWITCH_STATUS_SUCCESS) {
+		HT_WRITE(stream, "-ERR profile %s: cannot read RTP-IP/Ext-RTP-IP via sofia.status.info\n", profile_name);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (zstr(adv_ip)) {
+		switch_copy_string(adv_ip, rtp_ip, sizeof(adv_ip));
+	}
+
+	/* snapshot the live configuration; reload cannot free it under us */
+	cfg = ht_config_acquire();
+
+	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
+		HT_WRITE(stream, "-ERR cannot open core db\n");
+		ht_config_release(cfg);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	/*
+	 * Port policy (spec v2 7.4): the busy hash is built from the in-memory
+	 * session snapshot. Without the snapshot the batch is aborted and rolled
+	 * back (spec v2 7.4.7) instead of restoring rows blindly.
+	 */
+	ports = ht_ports_new(ht_ports_parse_policy(cfg ? cfg->ports_policy : NULL),
+						 cfg ? cfg->ports_probe : SWITCH_TRUE);
+
+	if (!ports) {
+		HT_WRITE(stream, "-ERR cannot take the session snapshot; batch aborted\n");
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  "handoff_takeover: session snapshot failed, aborting the batch\n");
+		ht_recovery_rollback(db, "snapshot_failed");
+		switch_cache_db_release_db_handle(&db);
+		ht_config_release(cfg);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	rs = calloc(1, sizeof(*rs));
+
+	if (rs) {
+		rs->rows = calloc(HT_MAX_ROWS, sizeof(*rs->rows));
+		rs->filter = filter;
+	}
+
+	if (!rs || !rs->rows) {
+		HT_WRITE(stream, "-ERR memory allocation failure\n");
+		goto done;
+	}
+
+	memset(&seen, 0, sizeof(seen));
+
+	/* 1. claimed rows of this profile (spec v2 6.2 scope) */
+	sql = switch_mprintf("select uuid, hostname, metadata, runtime_uuid, technology, takeover, "
+						 "switchs_uuid, source_switchs_uuid, source_local_ip "
+						 "from recovery "
+						 "where technology='%q' and profile_name='%q' and takeover=1 "
+						 "and switchs_uuid='%q' and runtime_uuid!='%q'",
+						 HT_TECHNOLOGY, profile_name, my, switch_core_get_uuid());
+
+	if (!sql) {
+		HT_WRITE(stream, "-ERR memory allocation failure\n");
+		goto done;
+	}
+
+	switch_cache_db_execute_sql_callback(db, sql, ht_collect_rows_cb, rs, &errmsg);
+
+	if (errmsg) {
+		HT_WRITE(stream, "-ERR SQL error: %s\n", errmsg);
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "handoff_takeover: SQL error: %s\n", errmsg);
+		switch_safe_free(errmsg);
+	}
+	switch_safe_free(sql);
+
+	if (rs->n == 0) {
+		goto done;
+	}
+
+	/* 2. rewrite media addresses and configured variables (spec v2 7) */
+	for (i = 0; i < rs->n; i++) {
+		char *new_meta = NULL;
+		const char *reason = NULL;
+		switch_bool_t deferred = SWITCH_FALSE;
+		ht_recovery_ctx_t rctx;
+
+		if (zstr(rs->rows[i].meta)) {
+			skipped++;
+			continue;
+		}
+
+		memset(&rctx, 0, sizeof(rctx));
+		rctx.hostname = rs->rows[i].hostname;
+		rctx.profile_name = profile_name;
+		rctx.uuid = rs->rows[i].uuid;
+		rctx.runtime_uuid = rs->rows[i].runtime_uuid;
+		rctx.technology = rs->rows[i].technology;
+		rctx.takeover = rs->rows[i].takeover;
+		rctx.switchs_uuid = rs->rows[i].switchs_uuid;
+		/*
+		 * source_switchs_uuid is the row's origin (spec v2 4.2). It does not
+		 * affect selection, quota or recovery; it is exposed to templates
+		 * only, for configurations written before the column was deprecated.
+		 */
+		rctx.source_switchs_uuid = rs->rows[i].source_switchs_uuid;
+		rctx.source_local_ip = rs->rows[i].source_local_ip;
+
+		if (ht_rewrite_metadata(rs->rows[i].meta, profile_name, cfg, &rctx, &seen,
+								ports, &deferred, rtp_ip, adv_ip,
+								&new_meta, &reason) != SWITCH_STATUS_SUCCESS) {
+			if (deferred) {
+				/*
+				 * Spec v2 7.4.6: keep the row in the DB, out of every pass,
+				 * until `takeover retry` puts it back into the queue.
+				 */
+				sql = switch_mprintf("update recovery set takeover=2 "
+									 "where uuid='%q' and hostname='%q' "
+									 "and takeover=1 and switchs_uuid='%q'",
+									 rs->rows[i].uuid, rs->rows[i].hostname, my);
+
+				if (sql) {
+					switch_cache_db_execute_sql(db, sql, NULL);
+					switch_safe_free(sql);
+				}
+
+				deferred_n++;
+				HT_WRITE(stream, "  deferred %s: %s\n", rs->rows[i].uuid, switch_str_nil(reason));
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "handoff_takeover: %s deferred (takeover=2): %s\n",
+								  rs->rows[i].uuid, switch_str_nil(reason));
+			} else {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "handoff_takeover: %s skipped: %s\n", rs->rows[i].uuid, switch_str_nil(reason));
+				HT_WRITE(stream, "  skipped %s: %s\n", rs->rows[i].uuid, switch_str_nil(reason));
+				skipped++;
+			}
+			continue;
+		}
+
+		sql = switch_mprintf("update recovery set metadata='%q' "
+							 "where uuid='%q' and hostname='%q' and takeover=1 and switchs_uuid='%q'",
+							 new_meta, rs->rows[i].uuid, rs->rows[i].hostname, my);
+
+		if (sql && switch_cache_db_execute_sql(db, sql, &errmsg) == SWITCH_STATUS_SUCCESS) {
+			rewritten++;
+			/*
+			 * The row is rewritten and will be resurrected: the source must
+			 * drop its live copy (spec v2 11.2). Collected in the same pass,
+			 * no second DB read. Added only after the confirmed UPDATE, so a
+			 * failed write never purges a session that will not come back.
+			 */
+			ht_uuid_csv_add(&purge_csv, rs->rows[i].uuid);
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: metadata update failed for %s: %s\n",
+							  rs->rows[i].uuid, switch_str_nil(errmsg));
+			switch_safe_free(errmsg);
+		}
+
+		switch_safe_free(sql);
+		switch_safe_free(new_meta);
+	}
+
+	/*
+	 * 2c. Tell the source node to purge its live copies BEFORE the recovery
+	 * pass (spec v2 11.2). Best effort: if the source is unreachable it is
+	 * most likely dead, which is the normal failure case.
+	 */
+	if (purge_csv.n > 0) {
+		const char *src_host = NULL;
+		const char *src_uuid = NULL;
+
+		for (i = 0; i < rs->n; i++) {
+			if (zstr(src_host) && !zstr(rs->rows[i].source_local_ip)) {
+				src_host = rs->rows[i].source_local_ip;
+			}
+			if (zstr(src_uuid) && !zstr(rs->rows[i].source_switchs_uuid)) {
+				src_uuid = rs->rows[i].source_switchs_uuid;
+			}
+			if (!zstr(src_host) && !zstr(src_uuid)) {
+				break;
+			}
+		}
+
+		if (zstr(src_host)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: profile %s: no source_local_ip, cannot "
+							  "ask the source to purge %d session(s)\n",
+							  profile_name, purge_csv.n);
+		} else {
+			ht_notify_source_purge(cfg, src_host, src_uuid, purge_csv.buf);
+		}
+	}
+
+	/* 3. recovery pass (spec v2 6), scoped by the same uuid filter */
+	if (rewritten > 0) {
+		int r = ht_recovery_recover(profile_name, filter);
+		*recovered = (r > 0) ? r : 0;
+	}
+
+	/* 4. verify: sessions must exist on this node */
+	for (i = 0; i < rs->n; i++) {
+		switch_core_session_t *session = switch_core_session_locate(rs->rows[i].uuid);
+
+		if (session) {
+			rs->rows[i].alive = SWITCH_TRUE;
+			(*verified)++;
+			ht_uuid_csv_add(ok, rs->rows[i].uuid);
+			switch_core_session_rwunlock(session);
+		} else {
+			ht_uuid_csv_add(fail, rs->rows[i].uuid);
+		}
+	}
+
+	/*
+	 * 5. clean the source node rows for verified sessions (spec v2 10).
+	 * The surviving session emits the platform CDR; the source rows are
+	 * bookkeeping only and would otherwise produce a phantom CDR.
+	 */
+	for (i = 0; i < rs->n; i++) {
+		if (rs->rows[i].alive) {
+			ht_cleanup_source_rows(db, rs->rows[i].uuid, rs->rows[i].hostname);
+
+			if (cleaned) {
+				(*cleaned)++;
+			}
+		}
+	}
+
+	ht_ports_get_stats(ports, &pstats);
+
+	/*
+	 * Port policy visibility (spec v2 7.4, 11.1): one NOTICE per profile with
+	 * the whole picture, and a WARNING when a port was kept without the
+	 * allocator reservation (risk R14).
+	 */
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+					  "handoff_takeover: profile %s ports: checked=%d kept=%d "
+					  "remapped=%d conflicts=%d batch_hits=%d failed=%d db_dups=%d\n",
+					  profile_name, pstats.checked, pstats.kept, pstats.remapped,
+					  pstats.conflicts, pstats.batch_hits, pstats.failed, pstats.db_dups);
+
+	if (pstats.kept > 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: profile %s: %d port(s) kept without an "
+						  "allocator reservation (risk R14); policy=remap avoids it\n",
+						  profile_name, pstats.kept);
+	}
+
+	if (pstats.failed > 0 || deferred_n > 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: profile %s: %d row(s) deferred (takeover=2), "
+						  "%d port request(s) failed; `takeover retry` re-queues them\n",
+						  profile_name, deferred_n, pstats.failed);
+	}
+
+	HT_WRITE(stream, "  profile %s: claimed=%d rewritten=%d skipped=%d deferred=%d "
+			 "recovered=%d verified=%d cleaned=%d ports: kept=%d remapped=%d "
+			 "conflicts=%d failed=%d\n",
+			 profile_name, rs->n, rewritten, skipped, deferred_n, *recovered, *verified,
+			 cleaned ? *cleaned : 0, pstats.kept, pstats.remapped,
+			 pstats.conflicts, pstats.failed);
+
+	 done:
+	/* reservations that never reached a session are a leak (spec v2 7.4.5) */
+	ht_ports_release_unused(ports);
+	ht_ports_destroy(&ports);
+	ht_uuid_csv_free(&purge_csv);
+
+	if (rs) {
+		if (rs->rows) {
+			for (i = 0; i < rs->n; i++) {
+				switch_safe_free(rs->rows[i].meta);
+			}
+			free(rs->rows);
+		}
+		free(rs);
+	}
+	switch_cache_db_release_db_handle(&db);
+	ht_config_release(cfg);
+
+	return SWITCH_STATUS_SUCCESS;
+}

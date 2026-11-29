@@ -1,0 +1,285 @@
+<configuration name="handoff_takeover.conf" description="Handoff Takeover">
+  <!--
+    Metadata rewrite policy, applied before sofia recovery (spec v2 7.8, 13).
+
+    A block is selected by (recovery.profile_name COLUMN, <direction> from
+    recovery.metadata). `direction` is inbound or outbound; there is no
+    "both" - duplicate the block instead.
+
+    <variables> rewrites an existing variable:
+      target = regexp ? substitute(old, regexp, value) : value
+      $1..$9 in value refer to the regexp capture groups.
+      When regexp does not match, the value is left unchanged.
+
+    <adds> creates a variable from a template. recovery.metadata IS the CDR
+    payload, so <adds> is the only way to carry a CDR field that is not in
+    metadata; values must be idempotent and non-empty:
+      {variables.NAME}          plain value of another metadata variable
+      {variables.NAME[REGEX]}   group 1 (or the whole match) of REGEX
+      {recovery.hostname}       recovery row field (hostname, profile_name,
+                                uuid, runtime_uuid, technology, takeover,
+                                switchs_uuid, source_switchs_uuid)
+    <removes> can destroy a CDR field: protected names are rejected, and
+    recovery-critical names produce a NOTICE at load.
+
+    <removes> never writes a value:
+      <remove name="X"/>                          always
+      <remove name="X" value="V"/>                only when plain value == V
+      <remove name="X" regexp="R" value="V"/>     only when substitute(old,R,V) == old
+
+    url-encode="true" means: stored metadata value is URL-decoded before
+    matching and the new value is URL-encoded before writing. `value` in
+    this file is always PLAIN text. XML escaping (< > &) is still
+    required - the file must be well-formed XML.
+  -->
+  <!--
+    RTP port policy for the recovery pass (spec v2 7.4).
+
+    check - keep the metadata port when the session snapshot (and the optional
+            bind probe) says it is free, otherwise take a fresh port from the
+            core allocator (switch_rtp_request_port). Default.
+    remap - always take a fresh port.
+    skip  - never touch the port (debug only).
+
+    probe="true" adds a real bind without SO_REUSEADDR on (ip,port) and
+    (ip,port+1) before a port is kept. It reduces false "free" answers for
+    sockets held outside FreeSWITCH.
+  -->
+  <!--
+    ESL transport to the SOURCE node (spec v2 13.2). When sessions are moved
+    from a live node, the target asks that node to drop its live copies via
+    the handoff_takeover::sessions_purge event; without it the source keeps
+    relaying RTP and its hangup deletes the recovery row for every node.
+
+    The ESL host is NOT configured here: it is read from
+    recovery.source_local_ip (mod_tarantool <addField> fills it on INSERT on
+    the source node). Only the port/user/password/timeout are global.
+
+      user=""        -> NULL (stock mod_event_socket authenticates by password)
+      password       -> default ClueCon
+      port           -> default 8021
+      timeout-ms     -> default 3000 (connect AND reply wait)
+  -->
+  <settings>
+    <esl user="" password="ClueCon" port="8021" timeout-ms="3000"/>
+    <ports policy="check" probe="true"/>
+  </settings>
+
+  <profiles>
+    <!-- outbound (b-leg): the source Via is saved as sip_recover_via and
+         reused in the recovery INVITE, leaking the source node address. -->
+    <profile name="internal" direction="outbound">
+      <removes>
+        <remove name="sip_recover_via"/>
+      </removes>
+
+      <!--
+        Examples (disabled):
+
+        <variables>
+          <variable name="sofia_profile_url"
+                    regexp="^sip:mod_sofia@[^:]+:(\d+)$"
+                    value="sip:mod_sofia@192.168.92.102:$1"
+                    url-encode="true"/>
+        </variables>
+
+        <adds>
+          <add name="handoff_source" value="{recovery.hostname}"/>
+          <add name="handoff_from" value="{variables.from_user[^(\d{10})$]}"/>
+        </adds>
+
+        <removes>
+          <remove name="sip_full_route"
+                  regexp="^<sip:([0-9.]+);lr>$"
+                  value="<sip:$1;lr>"/>
+        </removes>
+      -->
+    </profile>
+
+    <!-- inbound (a-leg): Via is rebuilt from the local profile, so the
+         default policy needs no rules. Keep the block so operators have a
+         place for inbound-specific rewrites. -->
+    <profile name="internal" direction="inbound"/>
+  </profiles>
+
+  <!--
+    External SQL (spec v2 13.5). Used by `takeover <src> <quota>`, `<uuid>`
+    and `<uuid> <profile>`; `takeover <src>` performs its own UPDATE and does
+    not need this section.
+
+    Rules:
+      - ${target}      this node (system), ${source} current owner of the row
+      - ${technology}  system, always 'sofia'
+      - ${runtime_uuid} system, this process (excludes already-restored rows)
+      - ${uuid}, ${profile}, ${quota}  command arguments
+      - ${list}        'u1','u2',... built by the module for update_tail
+      - values are substituted PRE-QUOTED and single-pass: never re-scanned
+      - one statement per template, no ';'
+      - pairs_* must return the uuid first and profile_name second
+      - source_by_uuid is the bootstrap query (not a uuid set)
+      - identifiers (aliases) must not be Tarantool reserved words: `out` is
+        reserved (hence the outer derived table is called `sel`), `uuid` is
+        reserved too but mod_tarantool quotes it automatically
+      - use derived tables, not CTE. Translation is version-dependent: for a
+        Tarantool 3.2+ target mod_tarantool inserts SEQSCAN before any
+        identifier after FROM/JOIN (only "FROM (" is skipped), for 2.10 it
+        inserts nothing. A template must be valid in BOTH modes, and a CTE
+        reference becomes "FROM SEQSCAN calls" in 3.2+ mode
+
+    mode="select-then-update" is the default and the only verified path.
+    mode="single-statement" is reserved for the Tarantool grammar check.
+  -->
+  <queries mode="select-then-update">
+    <!-- bootstrap for <uuid> / <uuid> <profile> -->
+    <query id="source_by_uuid"><sql><![CDATA[
+      SELECT DISTINCT switchs_uuid, profile_name
+        FROM recovery
+       WHERE uuid = ${uuid}
+         AND technology = ${technology}
+         AND runtime_uuid != ${runtime_uuid}
+    ]]></sql></query>
+
+    <!-- claim: self-guarding by the current owner. source_switchs_uuid keeps
+         the previous owner for the rollback (spec v2 4.2, 7.4.7); takeover=0
+         keeps deferred rows (takeover=2) out of a new claim. -->
+    <query id="update_base"><sql><![CDATA[
+      UPDATE recovery SET source_switchs_uuid = switchs_uuid,
+                          switchs_uuid = ${target},
+                          takeover = 1
+       WHERE switchs_uuid = ${source}
+         AND technology = ${technology}
+         AND takeover = 0
+         AND runtime_uuid != ${runtime_uuid}
+    ]]></sql></query>
+
+    <!-- appended only when the uuid set is not empty -->
+    <query id="update_tail"><sql><![CDATA[
+      AND uuid IN (${list})
+    ]]></sql></query>
+
+    <!-- <uuid>: the requested leg and its peer.
+         Derived tables instead of CTE: mod_tarantool injects SEQSCAN before
+         every identifier after FROM/JOIN (only "FROM (" is skipped), so a CTE
+         reference would become "FROM SEQSCAN calls" (spec v2 13.5). -->
+    <query id="pairs_uuid"><sql><![CDATA[
+      SELECT uuid, profile_name FROM (
+        SELECT aleg_uuid AS uuid, aleg_profile AS profile_name
+          FROM (
+            SELECT a.uuid AS aleg_uuid, a.profile_name AS aleg_profile,
+                   b.uuid AS bleg_uuid, b.profile_name AS bleg_profile
+              FROM recovery AS a
+              LEFT JOIN recovery AS b
+                ON get_aleg_bond(a.metadata) = b.uuid
+               AND b.switchs_uuid = ${source}
+               AND b.technology = ${technology}
+             WHERE a.switchs_uuid = ${source}
+               AND a.technology = ${technology}
+               AND a.runtime_uuid != ${runtime_uuid}
+          ) AS calls
+         WHERE aleg_uuid = ${uuid} OR bleg_uuid = ${uuid}
+        UNION
+        SELECT bleg_uuid AS uuid, bleg_profile AS profile_name
+          FROM (
+            SELECT a.uuid AS aleg_uuid, a.profile_name AS aleg_profile,
+                   b.uuid AS bleg_uuid, b.profile_name AS bleg_profile
+              FROM recovery AS a
+              LEFT JOIN recovery AS b
+                ON get_aleg_bond(a.metadata) = b.uuid
+               AND b.switchs_uuid = ${source}
+               AND b.technology = ${technology}
+             WHERE a.switchs_uuid = ${source}
+               AND a.technology = ${technology}
+               AND a.runtime_uuid != ${runtime_uuid}
+          ) AS calls
+         WHERE (aleg_uuid = ${uuid} OR bleg_uuid = ${uuid})
+           AND bleg_uuid IS NOT NULL
+      ) AS sel
+    ]]></sql></query>
+
+    <!-- <uuid> <profile>: the profile filters the REQUESTED leg only,
+         the peer leg is always moved together with it -->
+    <query id="pairs_uuid_profile"><sql><![CDATA[
+      SELECT uuid, profile_name FROM (
+        SELECT aleg_uuid AS uuid, aleg_profile AS profile_name
+          FROM (
+            SELECT a.uuid AS aleg_uuid, a.profile_name AS aleg_profile,
+                   b.uuid AS bleg_uuid, b.profile_name AS bleg_profile
+              FROM recovery AS a
+              LEFT JOIN recovery AS b
+                ON get_aleg_bond(a.metadata) = b.uuid
+               AND b.switchs_uuid = ${source}
+               AND b.technology = ${technology}
+             WHERE a.switchs_uuid = ${source}
+               AND a.technology = ${technology}
+               AND a.runtime_uuid != ${runtime_uuid}
+          ) AS calls
+         WHERE (aleg_uuid = ${uuid} AND aleg_profile = ${profile})
+            OR (bleg_uuid = ${uuid} AND bleg_profile = ${profile})
+        UNION
+        SELECT bleg_uuid AS uuid, bleg_profile AS profile_name
+          FROM (
+            SELECT a.uuid AS aleg_uuid, a.profile_name AS aleg_profile,
+                   b.uuid AS bleg_uuid, b.profile_name AS bleg_profile
+              FROM recovery AS a
+              LEFT JOIN recovery AS b
+                ON get_aleg_bond(a.metadata) = b.uuid
+               AND b.switchs_uuid = ${source}
+               AND b.technology = ${technology}
+             WHERE a.switchs_uuid = ${source}
+               AND a.technology = ${technology}
+               AND a.runtime_uuid != ${runtime_uuid}
+          ) AS calls
+         WHERE ((aleg_uuid = ${uuid} AND aleg_profile = ${profile})
+             OR (bleg_uuid = ${uuid} AND bleg_profile = ${profile}))
+           AND bleg_uuid IS NOT NULL
+      ) AS sel
+    ]]></sql></query>
+
+    <!-- takeover <src> <quota>: the quota counts sessions (leg_count), not
+         rows, so a bridged pair is taken whole (spec v2 5.3) -->
+    <query id="pairs_limit"><sql><![CDATA[
+      SELECT uuid, profile_name FROM (
+        SELECT aleg_uuid AS uuid, aleg_profile AS profile_name
+          FROM (
+            SELECT aleg_uuid, aleg_profile, bleg_uuid, bleg_profile, leg_count,
+                   SUM(leg_count) OVER (ORDER BY aleg_uuid) AS running_legs
+              FROM (
+                SELECT a.uuid AS aleg_uuid, a.profile_name AS aleg_profile,
+                       b.uuid AS bleg_uuid, b.profile_name AS bleg_profile,
+                       CASE WHEN b.uuid IS NOT NULL THEN 2 ELSE 1 END AS leg_count
+                  FROM recovery AS a
+                  LEFT JOIN recovery AS b
+                    ON get_aleg_bond(a.metadata) = b.uuid
+                   AND b.switchs_uuid = ${source}
+                   AND b.technology = ${technology}
+                 WHERE a.switchs_uuid = ${source}
+                   AND a.technology = ${technology}
+                   AND a.runtime_uuid != ${runtime_uuid}
+              ) AS calls
+          ) AS numbered
+         WHERE (running_legs - leg_count) < ${quota}
+        UNION
+        SELECT bleg_uuid AS uuid, bleg_profile AS profile_name
+          FROM (
+            SELECT aleg_uuid, aleg_profile, bleg_uuid, bleg_profile, leg_count,
+                   SUM(leg_count) OVER (ORDER BY aleg_uuid) AS running_legs
+              FROM (
+                SELECT a.uuid AS aleg_uuid, a.profile_name AS aleg_profile,
+                       b.uuid AS bleg_uuid, b.profile_name AS bleg_profile,
+                       CASE WHEN b.uuid IS NOT NULL THEN 2 ELSE 1 END AS leg_count
+                  FROM recovery AS a
+                  LEFT JOIN recovery AS b
+                    ON get_aleg_bond(a.metadata) = b.uuid
+                   AND b.switchs_uuid = ${source}
+                   AND b.technology = ${technology}
+                 WHERE a.switchs_uuid = ${source}
+                   AND a.technology = ${technology}
+                   AND a.runtime_uuid != ${runtime_uuid}
+              ) AS calls
+          ) AS numbered
+         WHERE (running_legs - leg_count) < ${quota}
+           AND bleg_uuid IS NOT NULL
+      ) AS sel
+    ]]></sql></query>
+  </queries>
+</configuration>

@@ -1,0 +1,728 @@
+# mod_handoff_takeover
+
+**🌐 [English](README.md) | [Русский](README_ru.md)**
+
+Targeted migration of FreeSWITCH SIP sessions between HA nodes via the stock
+sofia recovery mechanism. The module claims (`claim`) rows of the `recovery`
+table, rewrites `recovery.metadata`, kills local "ghosts" and resurrects the
+sessions on its own node.
+
+- Version: `1.1.0`
+- Sibling module: `mod_handoff_cluster` (cluster core, Stage 1)
+- Origin of the ideas: [`borikinternet/mod_demo_ai`](https://github.com/borikinternet/mod_demo_ai)
+  (Dmitriy Borisov master class, 2026) — see §1.3 on the v0 → v1 history
+
+---
+
+## 1. What the module does
+
+| Operation | Command | Result |
+|---|---|---|
+| Full takeover from a node | `takeover <switchs_uuid>` | all claimed rows of the source profiles are resurrected here |
+| Quota takeover | `takeover <switchs_uuid> <quota>` | deterministic set of calls (the quota is counted in sessions) |
+| Single call | `<uuid> [profile]` | the requested leg and its peer |
+| Silent teardown | `purge <uuid>\|all` | local sessions are terminated without a BYE |
+| Retry deferred rows | `takeover retry [<uuid>]` | `takeover=2` rows (no free port) are queued again |
+| Diagnostics | `status`, `list show [json]`, `list sessions`, `debug on\|off` | counters, history, live `session_table`, DEBUG rewrite log |
+
+### 1.1. Takeover flow
+
+```mermaid
+flowchart LR
+    A["claim<br/>recovery.switchs_uuid := me<br/>takeover := 1"] --> B["rewrite metadata<br/>variables / adds / removes"]
+    B --> P["port policy<br/>check: keep / remap"]
+    P --> C{"local duplicate<br/>locate(uuid)?"}
+    C -->|yes| D["purge<br/>rename → suppress_bye → hangup → wait"]
+    C -->|no| E["sofia recovery"]
+    D --> E
+    E --> F["verify<br/>locate(uuid)"]
+    F --> G["DELETE recovery<br/>cleanup channels/calls"]
+```
+
+### 1.2. Why `purge` is needed
+
+After a takeover, a live copy of the session remains in the source node's
+`session_manager.session_table`. On a reverse takeover the core replies with
+`[CRIT] Duplicate UUID!` ([`switch_core_session.c:2414`](../../../switch_core_session.c:2414)).
+
+`purge` releases the uuid **without signalling the subscriber**:
+
+1. a temporary uuid is generated (exactly 36 characters, guaranteed free);
+2. `suppress_bye=true` **and** `process_cdr=false` are set on the session
+   **and on its bridged partner**;
+3. local traces of the old uuid are deleted: `channels`, `calls`,
+   `sip_dialogs` — strictly by `hostname=<switch_core_get_switchname()>`;
+4. `switch_core_session_set_uuid(old → tmp)`;
+5. `switch_channel_hangup(tmp)` + wait until the session disappears from
+   `session_table`.
+
+`process_cdr=false` is a stock core key
+([`SWITCH_PROCESS_CDR_VARIABLE`](../../../include/switch_types.h:179)): in
+`switch_core_session_reporting_state()` it sets `do_extra_handlers=0`
+([`switch_core_state_machine.c:876–908`](../../../switch_core_state_machine.c:876)),
+so CDR modules are not invoked for the purged legs and no CDR for the "dead"
+call copy reaches the platform. The `CHANNEL_HANGUP_COMPLETE` event is still
+fired and carries `variable_process_cdr=false` — a platform that builds CDR
+from ESL can filter the record by it.
+
+`force_process_cdr` is not needed here and does not help: it is not a global
+switch but an internal CDR-module key "write the b-leg even when `log-b=false`"
+([`mod_json_cdr.c:455–460`](../../event_handlers/mod_json_cdr/mod_json_cdr.c:455)),
+and it is read **inside** `my_on_reporting()`, which is not called at all when
+`process_cdr=false`. For the same reason `process_cdr=false` does not disable
+the `reporting` hook (`SWITCH_API_REPORTING_HOOK_VARIABLE`,
+[`switch_core_state_machine.c:934`](../../../switch_core_state_machine.c:934)) —
+it runs outside `do_extra_handlers`.
+
+The rename before hangup is mandatory: on hangup
+`switch_core_recovery_untrack(force)` executes
+`delete from recovery where uuid=<session uuid>`
+([`switch_core_sqldb.c:3401`](../../../switch_core_sqldb.c:3401)) **without**
+`hostname`/`runtime_uuid`, i.e. on every node. Hanging up the original uuid
+would destroy the receipt the takeover is driven by.
+
+### 1.3. Version history: why v1
+
+**Version 0.x** was based on the ideas from
+[`borikinternet/mod_demo_ai`](https://github.com/borikinternet/mod_demo_ai)
+(Dmitriy Borisov master class, 2026): per-session migration via sofia recovery
+with call "holding" (hold-technology) and manual teardown of each leg. The
+approach had these drawbacks:
+
+- per-session logic does not scale to whole-node migration and quota;
+- there is no row ownership model (claim/fencing) — after an executor crash
+  its claims cannot be told apart from "foreign" ones, split-brain is not
+  resolved;
+- holding depends on the call scenario (an active call) and does not cover
+  other topologies;
+- local session "ghosts" on the source lead to `Duplicate UUID!` on a reverse
+  takeover;
+- the logic is scattered across call handlers instead of being concentrated in
+  a single "claim → rewrite → resurrect → confirm" transaction.
+
+**Version 1.x** is restructured around the **stock `sofia recover`**: the
+migration receipt is a `recovery` table row (written by sofia itself when
+`track_calls` is on), and the module layers flexible migration logic on top:
+
+- a claim model inside `recovery` itself (`takeover`, `switchs_uuid`) — the
+  row owner is visible in the DB, orphaned claims are re-claimed;
+- full, quota and targeted `<uuid> [profile]` takeover modes (the set is
+  computed by SQL from `<queries>`);
+- rewriting `recovery.metadata` (media addresses and CDR fields) before
+  resurrection;
+- `purge` — silent teardown of local duplicates without a BYE, so that the
+  `recovery` receipt survives;
+- a single pipeline and reporting (`status`, `list show`, `list sessions`).
+
+**1.1.0** adds the port policy (§2.5): `ip:port` validation against the live
+`session_table` and replacement via the stock core allocator
+(`switch_rtp_request_port()`), deferred `takeover=2` rows and the
+`takeover retry` command. No core patches required.
+
+Thus the "raw" demo-module idea became a universal mechanism running on the
+stock FreeSWITCH recovery engine.
+
+---
+
+## 2. Requirements
+
+### 2.1. Core patch: `suppress_bye` in `mod_sofia`
+
+The only core change is in `sofia_on_hangup()`
+([`mod_sofia.c:433`](../../endpoints/mod_sofia/mod_sofia.c:433), reference —
+[upstream v1.11.3, line 433](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c#L433)):
+right after `switch_mutex_lock(tech_pvt->sofia_mutex)` and **before** the
+`kick`/BYE/CANCEL/refuse branches:
+
+```c
+if (switch_true(switch_channel_get_variable(channel, "suppress_bye"))) {
+    if (tech_pvt->nh) {
+        nua_set_hparams(tech_pvt->nh,
+            NUTAG_PROXY("sip:127.0.0.1:9;transport=udp"),
+            NUTAG_SESSION_TIMER(0),
+            TAG_END());
+    }
+}
+```
+
+The mechanism is a **redirect to a discard sink**, not BYE suppression:
+
+- `NUTAG_PROXY("sip:127.0.0.1:9;transport=udp")` overrides the route of the
+  outgoing in-dialog `BYE` to local UDP port 9 (discard). The Request-URI stays
+  the client's, but the packet goes to the sink — the client never sees the BYE
+  (in tcpdump: `send ... to udp/[127.0.0.1]:9`);
+- `NUTAG_SESSION_TIMER(0)` disables RFC4028 on the "ghost" leg. Without it the
+  profile `session-timeout` would make nua send a `BYE` with `Reason: 408`;
+- the dialog terminates normally (after the BYE transaction expires, ~32 s),
+  the handle is freed — no leak and no residual BYEs on restart/reload.
+
+Why not the other options (verified on the test bench):
+
+| Option | Result |
+|---|---|
+| `TFLAG_BYE` (v2 patch) | `nua_bye()` is skipped, but the handle stays in `ready`: after `session-timeout` nua itself sends `BYE 408` with retransmissions, and on `nua_destroy()` at shutdown/reload — a flood of BYEs, the client replies `481` |
+| `nua_handle_destroy()` | on an active dialog destroy itself sends a BYE (`ready → terminating`) — the client gets the BYE immediately |
+| `NUTAG_CALLSTATE(terminated)` | the tag is asynchronous/get-only and is not applied before destroy; the handle leaks |
+| sink-redirect (current) | BYE only to `127.0.0.1:9`, no 408, the handle is freed |
+
+This does not cancel the partner leg: `tech_pvt->kick`
+([`mod_sofia.c:482`](../../endpoints/mod_sofia/mod_sofia.c:482)) always runs and
+tears the partner down via `switch_channel_hangup()`. It is silent only if
+`suppress_bye` is set on the partner in advance (done by
+`ht_purge_suppress_partner()`); then its own `sofia_on_hangup()` redirects the
+BYE to the sink.
+
+**Without the patch `purge` terminates the call with a BYE.**
+
+No other core changes are required: `switch_core_sqldb.c` stays stock (a
+deliberate decision; the residual shared-DB risk is covered in §8).
+
+### 2.2. Global variable `$${switchs_uuid}`
+
+The node identifier; set in `vars.xml`. Without it `load` logs a CRIT and all
+takeover commands return `-ERR no switchs_uuid on this node`.
+
+### 2.3. `mod_tarantool`: claim columns
+
+The `recovery` table must have three columns — they are added declaratively by
+the `<addField>` section in `tarantool.conf.xml`. **All three are mandatory:**
+without any of them the module cannot claim a row, select it by owner, or build
+a report.
+
+| Column | Mandatory | Meaning |
+|---|---|---|
+| `takeover` | yes | claim flag: `1` — claimed and participating in migration; `2` — claimed but not resurrected (no free port), waiting for `takeover retry`; `0`/NULL — not claimed |
+| `switchs_uuid` | yes | **current owner** of the row — the executor node; used for selection (`takeover <switchs_uuid>`) and re-claim protection (`runtime_uuid != ${runtime_uuid}`) |
+| `source_switchs_uuid` | yes | **previous owner**: the claim copies it from `switchs_uuid` before changing the owner. The return address on batch rollback; in templates `{recovery.source_switchs_uuid}` means "the node it was taken from" |
+
+`switchs_uuid` changes on every claim; `source_switchs_uuid` keeps the previous
+owner (the historical origin is lost after the first takeover).
+
+### 2.4. (mandatory) `rtp-port-usage-robustness=true`
+
+In `switch.conf`. Without this flag the port allocator hands out ports without
+a real `bind()` check, so `switch_rtp_request_port()` may return a port taken
+by an external process and the `keep` policy becomes meaningless.
+
+### 2.5. Port policy
+
+The `local_media_port` from metadata is applied by the core literally
+([`switch_core_media.c:14126`](../../../src/switch_core_media.c:14126)), and
+the bind uses `SO_REUSEADDR` — a conflict is not diagnosed. The module checks
+and, if needed, replaces the port **in the `local_media_ip` rewrite step**,
+before recovery:
+
+- the occupancy hash is built from the live `session_table` of this process
+  (`ht_sessions_snapshot()`), key `ip:port` + `ip:port+1` when `rtcp-mux` is
+  absent;
+- a conflict or `port=0` → a new port via `switch_rtp_request_port()` (the same
+  call the core uses in `choose_port`), the port is marked in the allocator;
+- free → the port is kept (`keep`, best-effort; see §8);
+- no port available → the row is marked `takeover=2` and waits for
+  `takeover retry`.
+
+Configuration in `handoff_takeover.conf.xml`:
+
+```xml
+<settings>
+  <ports policy="check" probe="true"/>  <!-- check | remap | skip -->
+</settings>
+```
+
+`check` is the default; `remap` — always a new port; `skip` — do not touch.
+`probe="true"` adds a bind without `SO_REUSEADDR` before `keep`.
+No core patches required.
+
+---
+
+## 3. Module layout
+
+| File | Purpose |
+|---|---|
+| `mod_handoff_takeover.c/.h` | load, API dispatcher, counters, global variables |
+| `ht_claim.c/.h` | claim model: `takeover_run/all/quota/selected/one` |
+| `ht_sql.c/.h` | external SQL templates: `${param}` substitution, `IN (...)` |
+| `ht_config.c/.h` | `handoff_takeover.conf.xml` parser, `<queries>`, limits |
+| `ht_template.c/.h` | value templates (`{variables.NAME[REGEX]}`), regexp |
+| `ht_recover.c/.h` | metadata rewrite, profile recover pass, cleanup |
+| `ht_recovery_recover.c/.h` | targeted recovery pass (core port) |
+| `ht_sessions.c/.h` | `session_table` snapshot: `{uuid, media_port, video_port, rtcp_mux, partner}` |
+| `ht_ports.c/.h` | port policy: occupancy hash, `ht_ports_choose()`, reserve/release |
+| `ht_purge.c/.h` | `ht_uuid_kill()` / `ht_uuid_kill_list()` / `ht_uuid_kill_csv()` / `ht_uuid_kill_all()` + `sessions_purge` subscription |
+| `ht_esl.c/.h` | ESL transport to the source node: `esl_connect_timeout`, `api`, CUSTOM event |
+| `ht_history.c/.h` | in-memory `list show` history |
+| `ht_api.c/.h` | bodies of `help`/`status`/`version`/`list`/`reload` |
+| `conf/handoff_takeover.conf.xml` | metadata rewrite policy + `<queries>` |
+| `build.sh` | pre-make helper (LOCAL_OBJS) + `--syntax-only` |
+
+---
+
+## 4. Build and install
+
+```bash
+# from the FreeSWITCH tree root
+./src/mod/omnipbx/mod_handoff_takeover/build.sh
+make mod_handoff_takeover
+make mod_handoff_takeover-install
+
+# quick syntax check without configure
+./src/mod/omnipbx/mod_handoff_takeover/build.sh --syntax-only
+```
+
+`build.sh` is mandatory: `modmake.rules` links only `mod_handoff_takeover.c`,
+while the helper files (`ht_*.c`) get into the `.so` only via the generated
+`LOCAL_OBJS`. Without it you get `undefined symbol` on `dlopen`.
+
+The module is registered in `build/modules.conf.in` and `configure.ac` by the
+`0030-handoff_takeover.patch`.
+
+---
+
+## 5. API
+
+```
+handoff_takeover takeover <switchs_uuid> [quota]
+handoff_takeover takeover retry [<uuid>]
+handoff_takeover <uuid> [profile]
+handoff_takeover purge <uuid>|<uuid,uuid,...>|all
+handoff_takeover status
+handoff_takeover list show [json]
+handoff_takeover list sessions
+handoff_takeover list reset
+handoff_takeover reload
+handoff_takeover debug on|off
+handoff_takeover version
+handoff_takeover help
+```
+
+### 5.1. Examples
+
+```
+freeswitch@node02> handoff_takeover takeover 01a06698-...-0101
++OK claimed 12 recovery row(s) from 01a06698-...-0101
+  profile internal: claimed=12 rewritten=12 skipped=0 recovered=12 verified=12 cleaned=12
++OK takeover from 01a06698-...-0101: claimed=12 recovered=12 verified=12 cleaned=12 profiles=1 duration=842ms
+
+freeswitch@node02> handoff_takeover <uuid>
++OK uuid <uuid>: owner 01a06698-...-0101
++OK claimed 2 recovery row(s) from 01a06698-...-0101
++OK takeover from ...: claimed=2 recovered=2 verified=2 cleaned=2 profiles=1 duration=120ms
+
+freeswitch@node02> handoff_takeover purge <uuid>
++OK requested=1 found=1 renamed=1 purged=1 timeouts=0 failed=0 cleaned=1 partners=1 marked=0 wait=120ms
+
+freeswitch@node02> handoff_takeover list sessions
++OK 2 local session(s) in session_table (this process only)
+uuid                                  local_media_ip:port                       local_video_ip:port                       rtcp-mux  uuid (partner)
+8f3c1e40-...-a1b2                    192.168.92.102:16384                      -                                         no        c7d2a901-...-4f10
+c7d2a901-...-4f10                    192.168.92.102:16388                      -                                         no        8f3c1e40-...-a1b2
+
+freeswitch@node02> handoff_takeover list sessions
++OK 2 local session(s) in session_table (this process only)
+uuid                                  local_media_ip:port                       local_video_ip:port                       rtcp-mux  uuid (partner)
+1aae4a8d-...-650f                    (192.168.92.102:21472)                    -                                         -         dc7b4bfb-...-79c3
+dc7b4bfb-...-79c3                    (192.168.92.102:22132)                    -                                         -         1aae4a8d-...-650f
+```
+
+### 5.2. `purge` report
+
+| Field | Meaning |
+|---|---|
+| `requested` | requested uuid (1 or snapshot size) |
+| `found` | how many were actually local |
+| `renamed` | `set_uuid` executed |
+| `purged` | destroy confirmed |
+| `timeouts` | did not wait for the session to leave `session_table` |
+| `failed` | `set_uuid`/snapshot errors |
+| `cleaned` | how many sessions got the local SQL cleanup |
+| `partners` | partner legs marked `suppress_bye` |
+| `marked` | marked in phase 1 of `purge all` |
+| `wait` | maximum wait, ms |
+
+`purge all` also destroys legitimate local calls — use it only in the
+node-return-after-partition scenario. An empty argument is deliberately
+forbidden.
+
+### 5.3. `list sessions`
+
+A dump of the **current process's** `session_manager.session_table`: which
+sessions the node holds right now, which local ports are occupied and who each
+leg is bridged to. Read-only — it claims or kills nothing.
+
+| Column | Meaning |
+|---|---|
+| `uuid` | session uuid in `session_table` |
+| `local_media_ip:port` | bind address (`local_media_ip`) and the reserved port |
+| `local_video_ip:port` | the same for video |
+| `rtcp-mux` | whether `a=rtcp-mux` is negotiated (`yes`/`no`) |
+| `uuid (partner)` | uuid of the bridged partner |
+
+Media column format:
+
+| Output | Meaning |
+|---|---|
+| `10.0.0.5:16400` | normal mode: bind address, `advertised_media_ip` equals the local one |
+| `10.0.0.5:16400->203.0.113.7` | bind on `10.0.0.5`, `203.0.113.7` is published in SDP (NAT / Ext-RTP-IP) |
+| `(10.0.0.5:16400)` | `CF_PROXY_MODE`: the port is **reserved**, but media flows directly between the phones (e.g. after `uuid_media off`) |
+| `-` | no port allocated at all |
+
+`CF_PROXY_MEDIA` (relay through the node) is printed as a plain `ip:port`,
+without parentheses: media really does pass through FreeSWITCH. With
+`CF_PROXY_MODE` the `rtcp-mux` column is `-`: RTCP does not go through the node.
+
+Ports are read **always**, including bypass sessions: `uuid_media off` sets
+`CF_PROXY_MODE` and regenerates SDP, but does not destroy the RTP socket and
+does not release the port — release happens only in `choose_port()` on a
+re-selection or in `switch_rtp_destroy`. Therefore `(port)` is a genuinely
+occupied port, important for the migration policy.
+
+Partner ports and `rtcp-mux` are not duplicated: the partner leg has its own
+row in the same dump (if it lives in this process). If the partner lives in
+another process or on another node, only its uuid is known.
+
+`rtcp-mux` is best-effort: there is no public API to `engine->rtcp_mux`, so the
+channel variable `rtcp_mux` is used (set by `rtcp-mux-auto-detect`), otherwise
+the presence of `a=rtcp-mux` in both `switch_m_sdp` and `switch_r_sdp`.
+
+The snapshot is limited to `HT_SESSION_PORTS_MAX` (4096) sessions; on overflow
+the header contains `TRUNCATED`. The `[json]` form is **deliberately absent**:
+a truncated JSON array would look valid but be incomplete — the consumer would
+have to trust a marker field. Fixed-column text is visibly cut and parsed
+line by line.
+
+### 5.4. Calling from another module
+
+```c
+switch_stream_handle_t stream = { 0 };
+SWITCH_STANDARD_STREAM(stream);
+switch_api_execute("handoff_takeover", "purge <uuid>", NULL, &stream);
+/* parse stream.data: "+OK requested=1 ..." */
+switch_safe_free(stream.data);
+```
+
+`switch_api_execute()` requires a non-empty `stream`.
+
+### 5.5. ESL events
+
+The module fires `CUSTOM` events with `handoff_takeover::*` subclasses. The
+events are **informational only** — they claim or kill nothing; subscribing to
+them does not affect migration. The events relate to takeover, not to `purge`:
+`purge` only writes to the log and the command report.
+
+Subscription (ESL):
+
+```
+event plain CUSTOM handoff_takeover::takeover_done
+event plain CUSTOM handoff_takeover::takeover_failed
+event plain CUSTOM handoff_takeover::recovery_aborted
+```
+
+#### 5.5.1. `handoff_takeover::takeover_done`
+
+One event per run — full (`takeover <uuid>`), quota
+(`takeover <uuid> <N>`) or single call (`<uuid>`). It is fired **always**, even
+if nothing could be migrated (`result=fail`).
+
+| Header | Type | Meaning |
+|---|---|---|
+| `result` | `ok`/`fail` | `ok` — at least one verified session |
+| `target` | node uuid | **who migrates** (`$${switchs_uuid}` of this node) |
+| `source` | node uuid | **from whom** (the command argument) |
+| `source-switchs-uuid` | node uuid | duplicate of `source`, kept for compatibility |
+| `claimed` | number | how many rows were claimed (UPDATE `takeover=1`) |
+| `recovered` | number | how many the recovery pass resurrected |
+| `verified` | number | how many sessions were actually found alive after the pass |
+| `failed` | number | how many claimed rows did not resurrect |
+| `uuids` | csv | uuid of **migrated** sessions, comma-separated (empty — none) |
+| `failed-uuids` | csv | uuid of **non-migrated** rows, comma-separated (empty — none) |
+| `duration-ms` | number | run duration, ms |
+
+`failed-uuids` merges all reasons: deferred (`takeover=2`, no free port),
+skipped (`skipped`: broken metadata, no port, `sip_invite_record_route`) and
+not resurrected after recovery. The reason is detailed in the WARNING log for
+that uuid and in `list show` (the `deferred` counter).
+
+#### 5.5.2. `handoff_takeover::takeover_failed`
+
+An additional event, fired **only** when `failed > 0`. Handy when you need
+just the failures without parsing `takeover_done`.
+
+| Header | Meaning |
+|---|---|
+| `target` | executor node |
+| `source` | source node |
+| `failed` | number of non-migrated rows |
+| `verified` | number of migrated rows |
+| `failed-uuids` | uuid of non-migrated rows (csv) |
+| `uuids` | uuid of migrated rows (csv) |
+
+#### 5.5.3. `handoff_takeover::recovery_aborted`
+
+Emergency termination of a batch with claim rollback (spec §7.4.7). Fired on a
+`session_table` snapshot failure or a recovery-pass SQL error; the rows are
+returned to the previous owner (`switchs_uuid = source_switchs_uuid`,
+`takeover=0`).
+
+| Header | Meaning |
+|---|---|
+| `result` | `ok`/`fail` — whether the rollback succeeded |
+| `reason` | `snapshot_failed` / `session_table_unavailable` |
+| `switchs-uuid` | the node whose claims were returned |
+
+#### 5.5.4. What the installer should listen to
+
+- takeover monitoring: `takeover_done` (`result`, `claimed`, `verified`,
+  `failed`, `duration-ms`);
+- loss alerts: `takeover_failed` — if `failed > 0`, inspect `failed-uuids`
+  (a common cause is an exhausted port pool, fixed by `takeover retry` after
+  the ports are released);
+- infrastructure alerts: `recovery_aborted` (`reason=snapshot_failed` —
+  `session_table` unavailable; `session_table_unavailable` — SQL error);
+- "who → to whom" correlation: the `source`/`target` pair.
+
+All three events carry `target`/`source` (except `recovery_aborted`, where
+there is a single node — `switchs-uuid`), so they can be joined by time and
+node.
+
+#### 5.5.5. `handoff_takeover::sessions_purge` (incoming event)
+
+The source receives it from the target over ESL. The module subscribes to this
+event **permanently** — from load to unload: a node does not know in advance
+when it will be chosen as a source, so it cannot "subscribe on demand".
+
+The purpose is to kill the live copies of migrated sessions on the source.
+Without this the source keeps sending RTP and, on termination, deletes the
+recovery row for all nodes.
+
+| Header | Meaning |
+|---|---|
+| `target` | `switchs_uuid` of the executor node |
+| `source` | `switchs_uuid` of the source node; must match `$${switchs_uuid}` |
+| `uuids` | csv of uuids to kill |
+
+Processing:
+
+- `source != $${switchs_uuid}`, or `target == self`, or empty `uuids` — the
+  event is ignored (DEBUG), `session_table` is not touched;
+- otherwise — a two-phase purge over the list (first mark all targets and
+  their partners `suppress_bye`/`process_cdr=false`, then kill) in a separate
+  thread, so that event delivery is not blocked;
+- the result goes to the log: NOTICE on success, WARNING on timeout/error.
+
+The event is sent from `takeover` after a successful metadata rewrite and
+**before** the recovery pass; if the source is unreachable, migration
+continues.
+
+---
+
+## 6. Configuration
+
+File: `conf/autoload_configs/handoff_takeover.conf.xml` (read directly via
+`switch_xml_parse_file`, not via `switch_xml_open_cfg`).
+
+### 6.1. Metadata rewrite policy
+
+```xml
+<profiles>
+  <profile name="internal" direction="outbound">
+    <variables>
+      <variable name="sofia_profile_url"
+                regexp="^sip:mod_sofia@[^:]+:(\d+)$"
+                value="sip:mod_sofia@192.168.92.102:$1"
+                url-encode="true"/>
+    </variables>
+    <adds>
+      <add name="handoff_source" value="{recovery.hostname}"/>
+    </adds>
+    <removes>
+      <remove name="sip_recover_via"/>
+    </removes>
+  </profile>
+  <profile name="internal" direction="inbound"/>
+</profiles>
+```
+
+- the block is selected by `(profile_name, direction)`; `direction` is `inbound`/`outbound`;
+- `<variables>`: `target = regexp ? substitute(old, regexp, value) : value`;
+- `<adds>`: template `{variables.NAME}`, `{variables.NAME[REGEX]}`, `{recovery.FIELD}`;
+- `<removes>`: ALWAYS, CMP (`value`) and REGEXP (`regexp` + `value`);
+- `url-encode="true"` — the value is stored URL-encoded (spec §7.8.6).
+
+`recovery.metadata` is the CDR carrier: `<adds>` is the only way to carry a CDR
+field that is not in metadata; `<removes>` is a destructive operation.
+
+### 6.2. `<queries>` section (external SQL)
+
+Only `SELECT`s returning `uuid` + `profile_name`; the `UPDATE` is generated in
+C. Mandatory substitutions: `${technology}`, `${runtime_uuid}`, `${list}`.
+Queries: `source_by_uuid`, `pairs_uuid`, `pairs_uuid_profile`, `pairs_limit`,
+`update_base`, `update_tail`.
+
+Tarantool restrictions taken into account in the config:
+
+- `WITH` — only at the start of a statement; CTEs are replaced with derived
+  tables;
+- `OUT` — a reserved word (the external alias is `sel`);
+- `SEQSCAN` is injected by mod_tarantool for 3.2+ (stock behaviour).
+
+Limits (`mod_handoff_takeover.h`): `HT_SQL_MAX_IN_UUIDS 1000`,
+`HT_MAX_ROWS 4096`, `HT_SQL_MAX_LEN 64 KiB`.
+
+### 6.3. ESL transport (migration from a live source)
+
+```xml
+<settings>
+  <esl user="" password="ClueCon" port="8021" timeout-ms="3000"/>
+</settings>
+```
+
+| Attribute | Default | Meaning |
+|---|---|---|
+| `user` | `""` | empty → `NULL` (stock `mod_event_socket` — password only) |
+| `password` | `ClueCon` | ESL password |
+| `port` | `8021` | source ESL port |
+| `timeout-ms` | `3000` | connect and reply wait |
+
+The host is not configured: it is taken from `recovery.source_local_ip`. The
+field is populated on the source node by `mod_tarantool`:
+
+```xml
+<addField>
+  <param table="recovery" field="source_local_ip" type="varchar(64)"
+         isNull="false" value="$${esl_ip}" in-line="true"/>
+</addField>
+```
+
+`$${esl_ip}` is a global variable with the node address reachable over ESL
+(`vars.xml`). It must be global: `in-line` resolves it via
+`switch_core_get_variable`, so the channel variable `local_media_ip` will not
+work. If `source_local_ip` is empty (old rows or the table migration was not
+performed), the source purge is skipped with a WARNING.
+
+Requirements: `event_socket` listens on a management address reachable from the
+target; ACL/password are mandatory (otherwise unauthorized session teardown is
+possible). The ESL client is compiled into the module (as in `mod_hash`), so
+there is no dependency on `mod_esl`.
+
+---
+
+## 7. Diagnostics
+
+| What | How |
+|---|---|
+| Counters | `handoff_takeover status` |
+| History | `handoff_takeover list show [json]` |
+| ESL events | `handoff_takeover::takeover_done` / `::takeover_failed` / `::recovery_aborted` / `::sessions_purge` — fields and subscription in §5.5 |
+| ESL transport | `sessions_purge sent to …` / `… failed (timeout)` / `sessions_purge from … result=Ok\|Failed` |
+| DEBUG rewrite log | `handoff_takeover debug on` |
+| Core logs | `[CRIT] Duplicate UUID!` — a local duplicate was not purged |
+| Module logs | `purge-all requested`, `cannot purge local ghost`, `row … was not resurrected` |
+
+### 7.1. Log levels
+
+| Event | Level |
+|---|---|
+| `purge-all requested, N local session(s)` | NOTICE |
+| partner marked `suppress_bye` | DEBUG (`HT_DEBUG`) |
+| session purged / timeout | DEBUG + report fields |
+| ghost could not be purged before recover | ERROR |
+| row not resurrected | WARNING |
+| `profile <p> ports: checked=… kept=… remapped=… conflicts=… batch_hits=… failed=… db_dups=…` (per-profile summary) | NOTICE |
+| `uuid=<u> port=<ip>:<port> busy (<hash\|rtcp\|probe>), remapping` (duplicate `ip:port`) | NOTICE |
+| `uuid=<u> port=<ip>:<old> -> <ip>:<new> remapped` (port replaced) | NOTICE |
+| `uuid=<u> port=<ip>:0 (no port in metadata) -> <ip>:<new> assigned` | NOTICE |
+| `port … action=keep` | DEBUG (`HT_DEBUG`, noisy) |
+| `profile <p>: N port(s) kept without an allocator reservation (risk R14)` | WARNING |
+| `profile <p>: N row(s) deferred (takeover=2), M port request(s) failed` | WARNING |
+| `session snapshot failed, aborting the batch` | ERROR + `recovery_aborted` |
+| `no RTP ports available on <ip>` | ERROR (row → `takeover=2`) |
+| `subscribed to handoff_takeover::sessions_purge` | NOTICE (at load) |
+| `sessions_purge sent to <ip>:<port>: <csv>` | NOTICE |
+| `sessions_purge to <ip>:<port> failed (<err>); the source keeps its sessions, continuing` | WARNING |
+| `sessions_purge ignored: source=… self=…` / `target==self` | DEBUG (`HT_DEBUG`) |
+| `sessions_purge from <target>: requested=… purged=… result=Ok\|Failed` | NOTICE / WARNING |
+| `profile <p>: no source_local_ip, cannot ask the source to purge N session(s)` | WARNING |
+
+A note on the WARNING `N port(s) kept without an allocator reservation (risk R14)`:
+with `policy="check"` the ports from metadata that are deemed free by the
+snapshot and probe are **kept as is**, but are not reserved in the core per-IP
+allocator (`switch_rtp_request_port()` is not called). On a subsequent
+`choose_port()` for a new session the core may hand out the same number,
+because the allocator considers it free; recovery applies `local_media_port`
+literally and does not touch the allocator. This is best-effort: there is no
+conflict right now (`conflicts=0`), but there is no guarantee for the future.
+It is eliminated by `policy="remap"` (every port is taken via the allocator);
+`rtp-port-usage-robustness=true` reduces the probability; the full solution is
+an API to reserve a specific port (backlog).
+
+### 7.2. Typical problems
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `[CRIT] Duplicate UUID!` | a local copy was not purged | update the module (it has `purge`) or run `purge <uuid>` manually |
+| CDR for a purged leg is still emitted | the platform builds CDR from the ESL event `CHANNEL_HANGUP_COMPLETE` or via the `reporting` hook, not a CDR module | filter by `variable_process_cdr=false` in the event; CDR modules invoked in REPORTING are not run when `process_cdr=false`. `force_process_cdr=false` will not help — it is read inside the module and only enables the b-leg |
+| the call ends with a BYE during `purge` | no `mod_sofia` patch (`suppress_bye`) | apply `0030-handoff_takeover.patch`, rebuild |
+| media "disappeared" after takeover, `PROXY AUDIO RTP` with a busy port in the log | `policy="skip"` or `keep`, and the port is taken by an external process | `policy="check"` + `probe="true"`; on recurrence — `policy="remap"` |
+| WARNING `N port(s) kept without an allocator reservation (risk R14)` | `policy="check"` kept the ports but did not reserve them in the core allocator | stock `check` behaviour; to eliminate — `policy="remap"` (the port changes) or `rtp-port-usage-robustness=true` |
+| `deferred (takeover=2)` keeps growing in `list show` | the port pool is exhausted or the session snapshot is unavailable | release ports (`uuid_kill` dead sessions), then `takeover retry` |
+| `-ERR uuid list: statement is too long` | quota > `HT_SQL_MAX_IN_UUIDS` (1000) | reduce the quota (batching is backlog) |
+| `-ERR single-call takeover needs <queries>` | the config has no `<queries>` section | add the section |
+| `-ERR uuid … not found in recovery` | no row, or `technology != sofia` | check `select * from recovery` |
+| `-ERR uuid … is already owned by this node` | takeover onto itself | stock refusal |
+| `-ERR no switchs_uuid on this node` | `$${switchs_uuid}` is not set | set it in `vars.xml` |
+
+---
+
+## 8. Limitations
+
+| Limitation | Value | Workaround |
+|---|---|---|
+| `HT_SQL_MAX_IN_UUIDS` | 1000 uuids in one `IN (...)` | reduce the quota; batching is backlog |
+| `HT_MAX_ROWS` | 4096 rows per pass | a repeated `takeover` picks up the rest |
+| Port policy | `keep` does not mark the port in the allocator (best-effort): a delayed collision is possible | `policy="remap"`; `rtp-port-usage-robustness=true`; an API to "reserve a specific port" is backlog |
+| Mode B (cross-wire) | not implemented | backlog |
+| Orphan scheduler | not implemented | manual `purge all` / Stage 4 |
+| `purge all` | also destroys legitimate calls | use only when a node returns after a partition |
+| Shared DB + split-brain | the core `CHANNEL_UUID`/`CHANNEL_DESTROY` update `channels`/`calls` **without** `hostname`: a rename/delete on one node affects the other node's row. `switch_core_sqldb.c` is left stock | `purge` cleans its own rows by `hostname`, but stock core events are global; in split-brain do not rely on `channels`/`calls`, the source of truth is `recovery` + `list sessions` |
+
+### 8.1. Out of scope
+
+- cluster arbitration (who migrates) — `mod_handoff_cluster`;
+- RE-INVITE rejection — `mod_sofia` terminates such a session itself;
+- CDR writing — built from the surviving session on hangup; for legs purged by
+  `purge` the CDR is suppressed (`process_cdr=false`);
+- terminal TLS pinning, Record-Route through the source — operational test-bench
+  checks.
+
+---
+
+## 9. Verified on the test bench
+
+Test bench: FreeSWITCH **v1.11.3**; the system database (Core DB) is
+[`mod_tarantool`](https://github.com/omnipbx/mod_tarantool) on top of Tarantool.
+
+| Scenario | Result |
+|---|---|
+| `takeover <src>` / `<uuid>` | migration works |
+| `purge <a-Leg>` / `<b-Leg>` | both legs without a BYE; no CDR for them (`process_cdr=false`) |
+| `purge all` | all sessions without a BYE, NOTICE in the log, CDR modules not invoked |
+| reverse takeover node01 → node02 → node01 | no `Duplicate UUID`, the `recovery` row survives |
+| `takeover <src>` and `<uuid>` without manual `suppress_bye` | `session_table` is cleaned, migration works both ways |
+
+The full regression is in spec §15.2 (scenarios 1–51).
+
+---
+
+## 10. License and author
+
+**License**: Mozilla Public License 2.0.
+
+**Author**: Filippov Anatoliy <error.email@mail.ru>
+
+The module is derived from FreeSWITCH
+(FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application)
+and uses its API (`switch_core_recovery_*` from
+[`switch_core_sqldb.c`](../../../switch_core_sqldb.c), the `mod_sofia` recovery
+mechanism, `switch_rtp_request_port()` from
+[`switch_core_port_allocator.c`](../../../switch_core_port_allocator.c), the ESL
+library from `libs/esl`), but contains no code of other modules.

@@ -1,0 +1,451 @@
+/*
+ * FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application
+ * Copyright (C) 2005-2026, Anthony Minessale II <anthm@freeswitch.org>
+ *
+ * Version: MPL 2.0
+ *
+ * The contents of this file are subject to the Mozilla Public License Version
+ * 1.1 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ * http://www.mozilla.org/MPL/
+ *
+ * Software distributed under the License is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+ * for the specific language governing rights and limitations under the
+ * License.
+ *
+ * Contributor(s):
+ * Filippov Anatoliy <error.email@mail.ru>
+ *
+ * ht_api.c -- API command bodies: help / status / version (spec v2 8)
+ */
+
+#include "mod_handoff_takeover.h"
+#include "ht_api.h"
+#include "ht_config.h"
+#include "ht_history.h"
+#include "ht_sessions.h"
+
+static int ht_claim_count(void)
+{
+	switch_cache_db_handle_t *db = NULL;
+	char *sql = NULL;
+	char *errmsg = NULL;
+	char buf[32] = "-1";
+	int n = -1;
+
+	if (zstr(ht_globals.switchs_uuid)) {
+		return -1;
+	}
+
+	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
+		return -1;
+	}
+
+	sql = switch_mprintf("select count(*) from recovery "
+						 "where technology='%q' and takeover=1 and switchs_uuid='%q'",
+						 HT_TECHNOLOGY, ht_globals.switchs_uuid);
+
+	if (sql) {
+		switch_cache_db_execute_sql2str(db, sql, buf, sizeof(buf), &errmsg);
+
+		if (errmsg) {
+			switch_safe_free(errmsg);
+		} else {
+			n = atoi(buf);
+		}
+		switch_safe_free(sql);
+	}
+
+	switch_cache_db_release_db_handle(&db);
+
+	return n;
+}
+
+/* deferred rows of this node: takeover=2 (spec v2 7.4.6) */
+static int ht_deferred_count(void)
+{
+	switch_cache_db_handle_t *db = NULL;
+	char *sql = NULL;
+	char *errmsg = NULL;
+	char buf[32] = "-1";
+	int n = -1;
+
+	if (zstr(ht_globals.switchs_uuid)) {
+		return -1;
+	}
+
+	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
+		return -1;
+	}
+
+	sql = switch_mprintf("select count(*) from recovery "
+						 "where technology='%q' and takeover=2 and switchs_uuid='%q'",
+						 HT_TECHNOLOGY, ht_globals.switchs_uuid);
+
+	if (sql) {
+		switch_cache_db_execute_sql2str(db, sql, buf, sizeof(buf), &errmsg);
+
+		if (errmsg) {
+			switch_safe_free(errmsg);
+		} else {
+			n = atoi(buf);
+		}
+		switch_safe_free(sql);
+	}
+
+	switch_cache_db_release_db_handle(&db);
+
+	return n;
+}
+
+switch_status_t ht_api_takeover_retry(switch_stream_handle_t *stream, const char *uuid)
+{
+	switch_cache_db_handle_t *db = NULL;
+	char *sql = NULL;
+	char *errmsg = NULL;
+	int left;
+
+	if (!stream) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (zstr(ht_globals.switchs_uuid)) {
+		stream->write_function(stream, "-ERR no switchs_uuid on this node\n");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
+		stream->write_function(stream, "-ERR cannot open core db\n");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (!zstr(uuid)) {
+		sql = switch_mprintf("update recovery set takeover=1 "
+							 "where uuid='%q' and takeover=2 and switchs_uuid='%q' "
+							 "and runtime_uuid!='%q'",
+							 uuid, ht_globals.switchs_uuid, switch_core_get_uuid());
+	} else {
+		sql = switch_mprintf("update recovery set takeover=1 "
+							 "where takeover=2 and switchs_uuid='%q' "
+							 "and runtime_uuid!='%q'",
+							 ht_globals.switchs_uuid, switch_core_get_uuid());
+	}
+
+	if (!sql) {
+		stream->write_function(stream, "-ERR memory allocation failure\n");
+		switch_cache_db_release_db_handle(&db);
+		return SWITCH_STATUS_MEMERR;
+	}
+
+	if (switch_cache_db_execute_sql(db, sql, &errmsg) != SWITCH_STATUS_SUCCESS) {
+		stream->write_function(stream, "-ERR retry failed: %s\n", switch_str_nil(errmsg));
+		switch_safe_free(errmsg);
+		switch_safe_free(sql);
+		switch_cache_db_release_db_handle(&db);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	switch_safe_free(sql);
+	switch_cache_db_release_db_handle(&db);
+
+	left = ht_deferred_count();
+
+	stream->write_function(stream, "+OK deferred rows re-queued (takeover=1); still deferred: %d\n",
+						   left < 0 ? 0 : left);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t ht_api_help(switch_stream_handle_t *stream)
+{
+	stream->write_function(stream, "Usage:\n");
+	stream->write_function(stream,
+						   "  takeover <switchs_uuid> [quota]   claim sessions of node <switchs_uuid>\n"
+						   "                                    and execute them here; quota: 0..65535\n"
+						   "  takeover retry [<uuid>]           put deferred rows (takeover=2) of this\n"
+						   "                                    node back into the claim queue\n"
+						   "  <uuid> [profile]                  take over one call (claim a-leg + peer)\n"
+						   "  purge <uuid>|all                  kill local session(s) WITHOUT signalling\n"
+						   "                                    the peer (ghost cleanup after handoff)\n"
+						   "  status                            runtime info + counters\n"
+						   "  list show [json]                  takeover history of this node\n"
+						   "  list sessions                     live session_table dump: uuid, local\n"
+						   "                                    RTP ports, rtcp-mux and the bridged peer\n"
+						   "  list reset                        clear the history\n"
+						   "  reload                            re-read handoff_takeover.conf.xml\n"
+						   "  debug on|off                      enable/disable DEBUG logging (default off)\n"
+						   "  version                           show version\n"
+						   "  help                              this list\n");
+	stream->write_function(stream, "Notes:\n");
+	stream->write_function(stream,
+						   "  quota 0 or omitted = full takeover of the source node;\n");
+	stream->write_function(stream,
+						   "  quota counts sessions (a bridged pair = 2) and is selected by\n"
+						   "  pairs_limit from <queries> in handoff_takeover.conf.xml;\n");
+	stream->write_function(stream,
+						   "  <uuid> moves the requested leg together with its peer; the optional\n"
+						   "  profile is the profile of the REQUESTED leg, not of the call;\n");
+	stream->write_function(stream,
+						   "  claims live in the `recovery` table: takeover=1, switchs_uuid=<this node>;\n");
+	stream->write_function(stream,
+						   "  media addresses are rewritten in recovery.metadata before recovery\n"
+						   "  (local_media_ip := RTP-IP, advertised_media_ip := Ext-RTP-IP);\n");
+	stream->write_function(stream,
+						   "  recovery.metadata is the CDR payload: <adds> carries CDR fields\n"
+						   "  that are not in metadata, <removes> can destroy CDR fields;\n");
+	stream->write_function(stream,
+						   "  purge sets suppress_bye on the session AND on its bridged partner, then\n"
+						   "  renames the session, removes the local channels/calls/sip_dialogs rows of\n"
+						   "  the old uuid and only then hangs up, so the recovery row survives and no\n"
+						   "  BYE is sent for either leg; 'purge all' marks every local session first\n"
+						   "  and also kills legitimate calls;\n");
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t ht_api_status(switch_stream_handle_t *stream)
+{
+	const ht_config_t *cfg;
+	int claims = ht_claim_count();
+
+	stream->write_function(stream, "+OK %s %s\n", HT_MODNAME, HT_VERSION);
+	stream->write_function(stream, "  switchs_uuid:       %s\n",
+						   zstr(ht_globals.switchs_uuid) ? "(not set)" : ht_globals.switchs_uuid);
+	stream->write_function(stream, "  technology:         %s\n", HT_TECHNOLOGY);
+	stream->write_function(stream, "  debug:              %s\n", ht_globals.debug ? "on" : "off");
+
+	if (claims < 0) {
+		stream->write_function(stream, "  claims:             n/a\n");
+	} else {
+		stream->write_function(stream, "  claims:             %d\n", claims);
+	}
+
+	{
+		int deferred = ht_deferred_count();
+
+		if (deferred < 0) {
+			stream->write_function(stream, "  deferred:           n/a\n");
+		} else {
+			stream->write_function(stream, "  deferred:           %d (takeover=2)\n", deferred);
+		}
+	}
+
+	stream->write_function(stream, "  takeovers:          started=%llu ok=%llu failed=%llu\n",
+						   (unsigned long long) ht_globals.takeovers_started,
+						   (unsigned long long) ht_globals.takeovers_ok,
+						   (unsigned long long) ht_globals.takeovers_failed);
+	stream->write_function(stream, "  sessions recovered: total=%llu\n",
+						   (unsigned long long) ht_globals.sessions_recovered_total);
+
+	if (!zstr(ht_globals.last_source)) {
+		stream->write_function(stream, "  last:               source=%s profile=%s uuid=%s duration=%ums\n",
+							   ht_globals.last_source,
+							   zstr(ht_globals.last_profile) ? "-" : ht_globals.last_profile,
+							   zstr(ht_globals.last_uuid) ? "-" : ht_globals.last_uuid,
+							   ht_globals.last_duration_ms);
+	}
+
+	cfg = ht_config_acquire();
+
+	if (cfg) {
+		stream->write_function(stream,
+							   "  rules:              profiles=%d vars=%d adds=%d removes=%d skipped=%d\n",
+							   cfg->n_profiles, cfg->n_vars, cfg->n_adds, cfg->n_removes, cfg->n_skipped);
+		stream->write_function(stream,
+							   "  queries:            %d (%s)%s\n",
+							   cfg->n_queries,
+							   zstr(cfg->sql_mode) ? "select-then-update" : cfg->sql_mode,
+							   cfg->n_queries ? "" : " -- <uuid> and quota are unavailable");
+		stream->write_function(stream, "  config:             %s%s\n",
+							   cfg->loaded ? "" : "(not loaded) ", cfg->path);
+		ht_config_release(cfg);
+	} else {
+		stream->write_function(stream, "  rules:              n/a\n");
+	}
+
+	stream->write_function(stream, "  history:            %d entries\n", ht_history_count());
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t ht_api_list_show(switch_stream_handle_t *stream, switch_bool_t json)
+{
+	if (json) {
+		ht_history_show_json(stream);
+	} else {
+		int deferred = ht_deferred_count();
+
+		ht_history_show_text(stream);
+
+		/*
+		 * Spec v2 8.5: deferred rows are not part of the history, but the
+		 * operator must see them -- they stay in the DB until `takeover retry`.
+		 */
+		stream->write_function(stream, "deferred (takeover=2): %d\n",
+							   deferred < 0 ? 0 : deferred);
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* list sessions (spec v2 8.10)                                       */
+/* ------------------------------------------------------------------ */
+
+static int ht_api_sessions_cmp_uuid(const void *a, const void *b)
+{
+	const ht_session_snap_t *sa = (const ht_session_snap_t *) a;
+	const ht_session_snap_t *sb = (const ht_session_snap_t *) b;
+
+	return strcmp(sa->uuid, sb->uuid);
+}
+
+/*
+ * One media endpoint column:
+ *
+ *   10.0.0.5:16400              bind address, advertised == local
+ *   10.0.0.5:16400->203.0.113.7 bind address + advertised_media_ip (NAT/Ext-RTP-IP)
+ *   (10.0.0.5:16400)            CF_PROXY_MODE: port reserved, media goes direct
+ *   -                           no port reserved
+ *
+ * CF_PROXY_MEDIA is a relay through this node, so it prints as a plain
+ * ip:port, not in brackets.
+ */
+static void ht_api_sessions_media_str(const ht_session_snap_t *s, int port,
+									  char *buf, switch_size_t len)
+{
+	char addr[80];
+
+	if (port <= 0) {
+		switch_copy_string(buf, "-", len);
+		return;
+	}
+
+	if (zstr(s->local_media_ip)) {
+		switch_snprintf(addr, sizeof(addr), "?:%d", port);
+	} else {
+		switch_snprintf(addr, sizeof(addr), "%s:%d", s->local_media_ip, port);
+	}
+
+	if (s->bypass) {
+		switch_snprintf(buf, len, "(%s)", addr);
+	} else if (!zstr(s->advertised_media_ip) && strcmp(s->advertised_media_ip, s->local_media_ip)) {
+		switch_snprintf(buf, len, "%s->%s", addr, s->advertised_media_ip);
+	} else {
+		switch_copy_string(buf, addr, len);
+	}
+}
+
+static const char *ht_api_sessions_mux_str(switch_bool_t mux)
+{
+	return mux ? "yes" : "no";
+}
+
+/*
+ * Plain text only: the dump is capped at HT_SESSION_PORTS_MAX (4096) rows and
+ * a silently truncated JSON array would be worse than a truncated table, so
+ * there is deliberately no [json] form. Consumers parse the columns.
+ */
+switch_status_t ht_api_list_sessions(switch_stream_handle_t *stream)
+{
+	ht_sessions_t snap;
+	int i;
+
+	if (!stream) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (ht_sessions_snapshot(NULL, HT_SESSION_PORTS_MAX, &snap) != SWITCH_STATUS_SUCCESS) {
+		stream->write_function(stream, "-ERR unable to snapshot session_table\n");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (snap.n > 1) {
+		qsort(snap.items, (size_t) snap.n, sizeof(snap.items[0]), ht_api_sessions_cmp_uuid);
+	}
+
+	stream->write_function(stream, "+OK %d local session(s) in session_table (this process only)%s\n",
+						   snap.n, snap.truncated ? " -- TRUNCATED" : "");
+	stream->write_function(stream,
+						   "%-36s  %-40s  %-40s  %-8s  %-36s\n",
+						   "uuid", "local_media_ip:port", "local_video_ip:port", "rtcp-mux",
+						   "uuid (partner)");
+
+	for (i = 0; i < snap.n; i++) {
+		const ht_session_snap_t *s = &snap.items[i];
+		char media[96], video[96];
+		const char *partner = "-";
+
+		ht_api_sessions_media_str(s, s->local_media_port, media, sizeof(media));
+		ht_api_sessions_media_str(s, s->local_video_port, video, sizeof(video));
+
+		if (!zstr(s->partner_uuid)) {
+			partner = s->partner_uuid;
+		}
+
+		stream->write_function(stream, "%-36s  %-40s  %-40s  %-8s  %-36s\n",
+							   s->uuid, media, video,
+							   s->bypass ? "-" : ht_api_sessions_mux_str(s->rtcp_mux),
+							   partner);
+	}
+
+	ht_sessions_free(&snap);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t ht_api_list_reset(switch_stream_handle_t *stream)
+{
+	int n = ht_history_reset();
+
+	stream->write_function(stream, "+OK history cleared (%d entries)\n", n);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t ht_api_reload(switch_stream_handle_t *stream)
+{
+	char err[256] = "";
+	switch_bool_t changed = SWITCH_FALSE;
+	const ht_config_t *cfg;
+
+	if (ht_config_reload(err, sizeof(err), &changed) != SWITCH_STATUS_SUCCESS) {
+		stream->write_function(stream,
+							   "-ERR configuration reload failed: %s (previous configuration kept)\n",
+							   err);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	cfg = ht_config_acquire();
+
+	if (cfg) {
+		stream->write_function(stream,
+							   "+OK configuration reloaded (profiles=%d, vars=%d, adds=%d, removes=%d, skipped=%d)\n",
+							   cfg->n_profiles, cfg->n_vars, cfg->n_adds, cfg->n_removes, cfg->n_skipped);
+		ht_config_release(cfg);
+	} else {
+		stream->write_function(stream, "+OK configuration reloaded\n");
+	}
+
+	if (changed) {
+		const char *xml_err = NULL;
+
+		if (switch_xml_reload(&xml_err) == SWITCH_STATUS_SUCCESS) {
+			stream->write_function(stream, "   xml_reload: ok\n");
+		} else {
+			stream->write_function(stream, "   xml_reload: warning: %s\n", switch_str_nil(xml_err));
+		}
+	} else {
+		stream->write_function(stream, "   xml_reload: skipped (configuration file unchanged)\n");
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t ht_api_version(switch_stream_handle_t *stream)
+{
+	stream->write_function(stream, "+OK %s %s\n", HT_MODNAME, HT_VERSION);
+
+	return SWITCH_STATUS_SUCCESS;
+}
