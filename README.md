@@ -575,8 +575,8 @@ Limits (`mod_handoff_takeover.h`): `HT_SQL_MAX_IN_UUIDS 1000`,
 
 The connector's purpose is to hand the source node a command to **purge the
 live copies of migrated sessions from memory**. The target does this after a
-successful metadata rewrite and before the recovery pass: otherwise the source
-keeps sending RTP and, when its copy terminates, deletes the `recovery` row on
+successful metadata rewrite and before the recovery pass: **otherwise the source
+keeps sending RTP** and, when its copy terminates, deletes the `recovery` row on
 every node. The request is not an `api` command but an ESL CUSTOM event: the
 module on the source subscribes to it permanently (from `load` to `unload`), so
 the target can send the event at any moment without knowing in advance which
