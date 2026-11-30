@@ -236,6 +236,199 @@ Configuration in `handoff_takeover.conf.xml`:
 `probe="true"` adds a bind without `SO_REUSEADDR` before `keep`.
 No core patches required.
 
+### 2.6. Tarantool service (multi-master)
+
+The test bench uses Tarantool as the FreeSWITCH system database (via
+`mod_tarantool`) in **multi-master** mode: each of the 8 nodes
+(`tnt01…tnt08`) is writable, replication conflicts are skipped
+(`replication_skip_conflict=true`), and MVCC is enabled
+(`memtx_use_mvcc_engine=true`). This is what allows any executor node to claim
+(`UPDATE recovery …`) while reading rows written by other nodes. The service
+configuration consists of three files.
+
+#### 2.6.1. `/etc/tarantool/socket.lua` — instance configuration
+
+`box.cfg`: unix socket `…control` + external `0.0.0.0:3301`, `memtx`/`wal`
+directories and the log, a full-mesh `replication` list of 8 nodes,
+`bootstrap_strategy='auto'` and replication timeouts, the multi-master flags
+(`replication_skip_conflict=true`, `memtx_use_mvcc_engine=true`,
+`read_only=false`), and checkpoint settings (256 MB / 1 hour). It then creates
+the `freeswitch` user (full rights on `universe`) and `replicator`
+(`replication`), and auto-loads every `*.lua` from the `app.socket/` directory
+next to the script — strictly in alphabetical order (`0001_…`, `0002_…`).
+
+```lua
+box.cfg({
+    -- Listening to a Unix socket and external network interface (port 3301)
+    listen = '/run/tarantool/socket/tarantool-socket.control,0.0.0.0:3301',
+    memtx_dir = '/var/lib/tarantool/socket',
+    wal_dir = '/var/lib/tarantool/socket',
+    log = '/var/log/tarantool/socket.log',
+
+    -- Full list of all 8 cluster nodes (full mesh)
+    replication = {
+        'replicator:replsecret@tnt01:3301',
+        'replicator:replsecret@tnt02:3301',
+        'replicator:replsecret@tnt03:3301',
+        'replicator:replsecret@tnt04:3301',
+        'replicator:replsecret@tnt05:3301',
+        'replicator:replsecret@tnt06:3301',
+        'replicator:replsecret@tnt07:3301',
+        'replicator:replsecret@tnt08:3301',
+    },
+
+    -- Initialization strategy and replication timeouts
+    bootstrap_strategy = 'auto',
+    replication_connect_timeout = 30,
+    replication_sync_timeout = 30,
+
+    -- All nodes are writable (multi-master)
+    replication_skip_conflict = true,
+    memtx_use_mvcc_engine = true,
+    read_only = false,
+
+    -- Snapshot settings (256 MB or 1 hour)
+    checkpoint_wal_threshold = 268435456,
+    checkpoint_interval = 3600,
+    checkpoint_count = 2,
+})
+
+-- Creating users and granting rights
+local ok, err = pcall(function()
+    box.schema.user.create('freeswitch', {password = 'P@ssw0rd', if_not_exists = true})
+    box.schema.user.grant('freeswitch', 'read,write,execute,create,alter,drop', 'universe', nil, {if_not_exists = true})
+    box.schema.user.create('replicator', {password = 'replsecret', if_not_exists = true})
+    box.schema.user.grant('replicator', 'replication', nil, nil, {if_not_exists = true})
+end)
+if not ok then error(err, 2) end
+
+-- The name of the directory with application scripts (for another service, change only this line)
+local APP_DIR_NAME = 'app.socket'
+
+-- Automatically loads all .lua files from the specified directory next to the current script.
+local fio = require('fio')
+local log = require('log')
+
+local script_path = debug.getinfo(1, 'S').source:sub(2)
+local base_dir = fio.dirname(fio.abspath(script_path))
+local app_dir = fio.pathjoin(base_dir, APP_DIR_NAME)
+
+if fio.path.is_dir(app_dir) then
+    local files = fio.glob(fio.pathjoin(app_dir, '*.lua'))
+    table.sort(files) -- We load strictly in alphabetical order (01_..., 02_...)
+
+    for _, file in ipairs(files) do
+        log.info('Loading app script: %s', file)
+        local chunk, load_err = loadfile(file)
+        if not chunk then
+            log.error('Failed to compile %s: %s', file, load_err)
+            error(load_err)
+        end
+        local run_ok, run_err = pcall(chunk)
+        if not run_ok then
+            log.error('Failed to execute %s: %s', file, run_err)
+            error(run_err)
+        end
+    end
+else
+    log.warn('App directory not found or is not a directory: %s', app_dir)
+end
+```
+
+#### 2.6.2. `/etc/tarantool/app.socket/0001_recovery.lua` — SQL functions
+
+`box.ctl.wait_rw()` waits until the node is read-write, then two SQL functions
+are registered (`exports={'SQL'}`, `is_deterministic=true`):
+
+- `GET_ALEG_BOND(metadata)` — returns the b-Leg uuid (from the current
+  `signal_bond`, otherwise from `originator`/`originating_leg_uuid` taking
+  `transfer_history` into account), or `NULL` if the row is a callee b-Leg.
+  This is exactly what the `pairs_*` templates in `<queries>` (§6.2) use to
+  link the legs;
+- `GET_VAR_TAG(metadata, tag)` — extracts the value of variable `tag` from
+  `<variables>` in the metadata (direction, numbers, etc.).
+
+```lua
+box.ctl.wait_rw()
+
+-- Registering SQL functions (if needed for direct SQL queries)
+box.schema.func.drop('get_aleg_bond', {if_exists = true})
+box.schema.func.create('get_aleg_bond', {
+    language = 'LUA',
+    returns = 'STRING',
+    if_not_exists = true,
+    body = [[function(xml)
+        if type(xml) ~= 'string' then return nil end
+        local vars = string.match(xml, '<variables>(.-)</variables>')
+        if not vars then return nil end
+
+        -- We check only the current signal_bond (bridge_uuid retains the old value during the transfer)
+        local bond = string.match(vars, '<signal_bond>([0-9a-fA-F%-]+)</signal_bond>')
+        if bond and #bond ~= 36 then bond = nil end
+
+        local orig = string.match(vars, '<originator>([0-9a-fA-F%-]+)</originator>') or
+                     string.match(vars, '<originating_leg_uuid>([0-9a-fA-F%-]+)</originating_leg_uuid>')
+
+        if orig then
+            -- If this is a classic b-Leg (originator matches the current interlocutor) -> we filter it out
+            if bond and orig == bond then
+                return nil
+            end
+            -- If the call was not transferred (no transfer_history) and there is no active signal_bond -> this is the called b-Leg -> we filter it out
+            if not bond and not string.find(vars, '<transfer_history>', 1, true) then
+                return nil
+            end
+        end
+
+        return bond or ''
+    end]],
+    param_list = {'STRING'},
+    exports = {'SQL'},
+    is_deterministic = true
+})
+
+box.schema.func.drop('GET_VAR_TAG', {if_exists = true})
+box.schema.func.create('GET_VAR_TAG', {
+    language = 'LUA',
+    returns = 'STRING',
+    if_not_exists = true,
+    body = [[function(xml, tag)
+        if type(xml) ~= 'string' or type(tag) ~= 'string' then return nil end
+        local vars = string.match(xml, '<variables>(.-)</variables>')
+        if not vars then return nil end
+        return string.match(vars, '<' .. tag .. '>%s*([^<]-)%s*</' .. tag .. '>')
+    end]],
+    param_list = {'STRING', 'STRING'},
+    exports = {'SQL'},
+    is_deterministic = true
+})
+```
+
+#### 2.6.3. `/etc/tarantool/app.socket/0001_recovery.sql` — test SQL
+
+A verification query: a-Leg/b-Leg pairs from `recovery` where
+`GET_ALEG_BOND()` returned a uuid, with direction and numbers decoded via
+`GET_VAR_TAG()`. It is used to validate the functions and classify the legs
+before a `takeover` run.
+
+```sql
+SELECT
+    a.uuid AS aleg_uuid,
+    GET_VAR_TAG(a.metadata, 'direction') AS aleg_direction,
+    GET_VAR_TAG(a.metadata, 'sip_from_user') AS aleg_from,
+    GET_VAR_TAG(a.metadata, 'dialed_user') AS aleg_to,
+    b.uuid AS bleg_uuid,
+    GET_VAR_TAG(b.metadata, 'direction') AS bleg_direction,
+    GET_VAR_TAG(b.metadata, 'sip_to_user') AS bleg_to
+FROM SEQSCAN recovery AS a
+LEFT JOIN recovery AS b
+    ON GET_ALEG_BOND(a.metadata) = b.uuid
+WHERE GET_ALEG_BOND(a.metadata) IS NOT NULL;
+```
+
+The passwords in the listings are test-bench ones
+(`P@ssw0rd`, `replsecret`); replace them in production.
+
 ---
 
 ## 3. Module layout
