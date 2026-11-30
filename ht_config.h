@@ -47,6 +47,25 @@
 #include "mod_handoff_takeover.h"
 #include "ht_template.h"
 
+/*
+ * <esl retry="0..5" interval-retry="100..5000"
+ *      ack-timeout-ms="100..3000"/> (spec v2 13.2)
+ *
+ * timeout-ms    -- connect only;
+ * retry         -- connect retries (transient network/host failure);
+ * interval-retry-- pause between connect retries;
+ * ack-timeout-ms-- DEADLINE for sessions_purge_done per attempt: the wait
+ *                  ends as soon as the ack arrives, this is only the cap
+ *                  when the source module does not answer.
+ */
+#define HT_ESL_RETRY_MAX            5
+#define HT_ESL_RETRY_INTERVAL_MIN   100
+#define HT_ESL_RETRY_INTERVAL_MAX   5000
+#define HT_ESL_RETRY_INTERVAL_DEF   1000
+#define HT_ESL_ACK_TIMEOUT_MIN      100
+#define HT_ESL_ACK_TIMEOUT_MAX      3000
+#define HT_ESL_ACK_TIMEOUT_DEF      1000
+
 typedef enum {
 	HT_RULE_SET = 0,
 	HT_RULE_ADD,
@@ -67,6 +86,12 @@ typedef struct ht_rule {
 typedef struct ht_profile_rules {
 	char name[HT_PROFILE_LEN];
 	char direction[HT_DIRECTION_LEN];	/* "inbound" / "outbound" */
+	/*
+	 * <profile ... allow-record-route="true|false"> (spec v2 7.6).
+	 * false (default): a row with sip_invite_record_route is rejected;
+	 * true: the row is migrated as is (the proxy stays in the path).
+	 */
+	switch_bool_t allow_record_route;
 	ht_rule_t *vars;
 	ht_rule_t *adds;
 	ht_rule_t *removes;
@@ -98,14 +123,21 @@ typedef struct ht_config {
 	switch_bool_t ports_probe;
 	/*
 	 * <settings><esl user="" password="ClueCon" port="8021"
-	 *                timeout-ms="3000"/></settings> (spec v2 13.2).
+	 *                timeout-ms="3000" retry="0..5"
+	 *                interval-retry="100..5000"
+	 *                ack-timeout-ms="100..3000"
+	 *                ack-lists="true|false"/></settings> (spec v2 13.2).
 	 * The ESL host is NOT configured here: it comes from
 	 * recovery.source_local_ip of the source node.
 	 */
 	char esl_user[64];
 	char esl_password[64];
 	switch_port_t esl_port;
-	int esl_timeout_ms;
+	int esl_timeout_ms;			/* connect only */
+	int esl_retry;				/* connect retries, 0..HT_ESL_RETRY_MAX, default 0 */
+	int esl_retry_interval_ms;	/* pause between connect retries, default 1000 */
+	int esl_ack_timeout_ms;		/* ack deadline per attempt, default 1000 */
+	switch_bool_t esl_ack_lists;	/* include uuids_cleaned/uuids_failed in the ack, default TRUE */
 	int refs;					/* protected by the configuration mutex */
 	int n_profiles;
 	int n_vars;

@@ -605,12 +605,18 @@ events are **informational only** — they claim or kill nothing; subscribing to
 them does not affect migration. The events relate to takeover, not to `purge`:
 `purge` only writes to the log and the command report.
 
+The `schema-version` header (`1`) is added automatically when any event is
+created (`ht_event_create()` locally, `ht_esl_event_create()` for remote ESL
+events), so it is present even in events that did not exist when a consumer
+was written.
+
 Subscription (ESL):
 
 ```
 event plain CUSTOM handoff_takeover::takeover_done
 event plain CUSTOM handoff_takeover::takeover_failed
 event plain CUSTOM handoff_takeover::recovery_aborted
+event plain CUSTOM handoff_takeover::sessions_purge_done
 ```
 
 #### 5.5.1. `handoff_takeover::takeover_done`
@@ -703,11 +709,44 @@ Processing:
 - otherwise — a two-phase purge over the list (first mark all targets and
   their partners `suppress_bye`/`process_cdr=false`, then kill) in a separate
   thread, so that event delivery is not blocked;
-- the result goes to the log: NOTICE on success, WARNING on timeout/error.
+- the result goes to the log: NOTICE on success, WARNING on timeout/error;
+- every uuid is classified (`found`/`purged`/`timeout`/`failed`) and the
+  outcome is reported in the `sessions_purge_done` reply (§5.5.6).
 
 The event is sent from `takeover` after a successful metadata rewrite and
 **before** the recovery pass; if the source is unreachable, migration
 continues.
+
+#### 5.5.6. `handoff_takeover::sessions_purge_done`
+
+The source's logical reply to `sessions_purge`. It is sent over the **same**
+ESL connection the request arrived on (the target subscribes to this subclass
+up front) and is also fired locally on the source; the target re-fires it
+locally on receipt. The outcome: an observer sees one uniform ack regardless of
+which node reports.
+
+| Header | Meaning |
+|---|---|
+| `schema-version` | event schema version (`1`) |
+| `target` | echo of the request `target` (executor node) |
+| `source` | echo of the request `source` (source node) |
+| `cleaned` | number actually purged on the source (always) |
+| `failed` | number not purged: absent, rename error or timeout (always) |
+| `uuids_cleaned` | csv of uuids purged; only with `ack-lists="true"` (default) |
+| `uuids_failed` | csv of uuids not purged; only with `ack-lists="true"` (default) |
+
+With `ack-lists="true"` one ack carries up to 1024 uuids across both lists
+(~37 KiB), which fits the ESL client packet limit (64 KiB); the lists are
+heap-allocated and released after use. With `ack-lists="false"` (§6.3) the
+lists are omitted — only the numeric `cleaned`/`failed` counters remain, so the
+ack stays small; the target takes the counters from these headers.
+
+The target waits for the ack up to `ack-timeout-ms` (a deadline, not a sleep:
+the wait ends as soon as the ack arrives, happy path is one RTT ≈20 ms).
+`timeout-ms` bounds only connect, and `retry`/`interval-retry` retry **connect
+only**; once connected, a missing ack is not retried — the purge is treated as
+not performed (§6.3). If the source is unreachable, the target fires an ack with
+`uuids_failed` equal to the whole requested list.
 
 ---
 
@@ -727,22 +766,49 @@ File: `conf/autoload_configs/handoff_takeover.conf.xml` (read directly via
                 value="sip:mod_sofia@192.168.92.102:$1"
                 url-encode="true"/>
     </variables>
-    <adds>
-      <add name="handoff_source" value="{recovery.hostname}"/>
-    </adds>
     <removes>
       <remove name="sip_recover_via"/>
+      <!-- "rewrite from scratch": removes runs before adds -->
+      <remove name="sip_full_route"
+              regexp="^<sip:([0-9.]+);lr>$"
+              value="<sip:$1;lr>"/>
     </removes>
+    <adds>
+      <add name="handoff_source" value="{recovery.hostname}"/>
+      <add name="sip_full_route" value="<sip:192.168.92.102;lr>"/>
+    </adds>
   </profile>
   <profile name="internal" direction="inbound"/>
 </profiles>
 ```
 
 - the block is selected by `(profile_name, direction)`; `direction` is `inbound`/`outbound`;
-- `<variables>`: `target = regexp ? substitute(old, regexp, value) : value`;
-- `<adds>`: template `{variables.NAME}`, `{variables.NAME[REGEX]}`, `{recovery.FIELD}`;
+- application order: `<variables>` → `<removes>` → `<adds>` (spec §7.8.9);
+- `<variables>`: replaces an existing value,
+  `target = regexp ? substitute(old, regexp, value) : value`;
 - `<removes>`: ALWAYS, CMP (`value`) and REGEXP (`regexp` + `value`);
+- `<adds>`: creates a field from a template `{variables.NAME}`,
+  `{variables.NAME[REGEX]}`, `{recovery.FIELD}`; never overwrites an existing one;
+- `remove X` + `add X` in one block means "rewrite X from scratch" (delete and
+  recreate), unlike `<variables>` which replaces the value in place;
 - `url-encode="true"` — the value is stored URL-encoded (spec §7.8.6).
+
+Profile attribute `allow-record-route="true|false"` (default `false`) allows
+migrating rows with a non-empty `sip_invite_record_route` (a proxy in the
+signalling path); when `true`, a NOTICE is logged once per profile. Enable it
+only if the proxy is reachable from the new owner (spec §7.6).
+
+Name rules (spec §7.8.7):
+
+- a name may appear once per section — the first rule wins, the rest are skipped;
+- `<variables>` wins over `<adds>`/`<removes>`: on a name collision the
+  `<adds>`/`<removes>` rule is skipped;
+- `<adds>` + `<removes>` with the same name are allowed (that is "rewrite from
+  scratch");
+- duplicates and conflicts **do not disable the config**: on `load` and
+  `reload` a WARNING `duplicate rule for 'X' (section=…, kept=…)` is logged and
+  the `skipped` counter grows. Syntax errors (bad `regexp`, `<add>` without
+  `value`, etc.) still disable all rules.
 
 `recovery.metadata` is the CDR carrier: `<adds>` is the only way to carry a CDR
 field that is not in metadata; `<removes>` is a destructive operation.
@@ -777,7 +843,9 @@ node will be chosen as the source.
 
 ```xml
 <settings>
-  <esl user="" password="ClueCon" port="8021" timeout-ms="3000"/>
+  <esl user="" password="ClueCon" port="8021" timeout-ms="3000"
+       retry="0" interval-retry="1000" ack-timeout-ms="1000"
+       ack-lists="true"/>
 </settings>
 ```
 
@@ -786,7 +854,22 @@ node will be chosen as the source.
 | `user` | `""` | empty → `NULL` (stock `mod_event_socket` — password only) |
 | `password` | `ClueCon` | ESL password |
 | `port` | `8021` | source ESL port |
-| `timeout-ms` | `3000` | connect and reply wait |
+| `timeout-ms` | `3000` | **connect** deadline only (not the ack wait) |
+| `retry` | `0` | extra **connect** attempts, `0..5` |
+| `interval-retry` | `1000` | pause between connect attempts, ms, `100..5000` |
+| `ack-timeout-ms` | `1000` | `sessions_purge_done` ack deadline, ms, `100..3000` |
+| `ack-lists` | `true` | `true` — include `uuids_cleaned`/`uuids_failed` in the ack; `false` — numeric `cleaned`/`failed` only (small event) |
+
+The three timeouts are independent:
+
+- `timeout-ms` bounds only ESL connection establishment;
+- `retry`/`interval-retry` retry **connect only**; once connected, a missing ack
+  is not retried — the source did not answer within the deadline, so the purge
+  is treated as not performed;
+- `ack-timeout-ms` is an ack deadline, **not** a sleep: the wait ends as soon as
+  the ack arrives (happy path is one RTT, ≈20 ms); without a reply it waits
+  exactly `ack-timeout-ms`, after which the purge is treated as not performed
+  and the takeover continues.
 
 The host is not configured: it is taken from `recovery.source_local_ip`. The
 field is populated on the source node by `mod_tarantool`:
@@ -806,13 +889,14 @@ performed), the source purge is skipped with a WARNING.
 
 #### 6.3.1. `handoff_takeover::sessions_purge` event
 
-The event is produced by the target's ESL connector (`ht_esl_event()` in
-`ht_esl.c`):
+The event is produced by the target's ESL connector
+(`ht_esl_sessions_purge()` in `ht_esl.c`):
 `esl_event_create_subclass(ESL_EVENT_CUSTOM, "handoff_takeover::sessions_purge")`
 + `esl_sendevent()`. The source receives it via `switch_event_bind_removable()`
 (class `SWITCH_EVENT_CUSTOM`, subclass `handoff_takeover::sessions_purge`); the
 handler is `ht_on_sessions_purge()` in `ht_purge.c`; the subscription lives
-from `load` to `unload`.
+from `load` to `unload`. Before sending, the target subscribes to
+`sessions_purge_done` and waits for the ack on the same connection (§5.5.6).
 
 | Header | Mandatory | Meaning |
 |---|---|---|
@@ -820,16 +904,18 @@ from `load` to `unload`.
 | `source` | yes | `$${switchs_uuid}` of the source node; must match the local one, otherwise the event is ignored (DEBUG) |
 | `uuids` | yes | csv of session uuids to purge; empty → the event is ignored |
 
-Processing: a two-phase `ht_uuid_kill_list()` in a separate detached thread
+Processing: a two-phase purge over the list in a separate detached thread
 (first mark all targets and their partners `suppress_bye`/`process_cdr=false`,
 then kill), so that event delivery is not blocked. The result is logged:
 NOTICE `sessions_purge from <target>: requested=… purged=… result=Ok`, or
-WARNING on timeout/error.
+WARNING on timeout/error. The source then fires `sessions_purge_done`
+(`uuids_cleaned`/`uuids_failed`) — over the same connection and locally.
 
 Subscription for an external observer (ESL):
 
 ```
 event plain CUSTOM handoff_takeover::sessions_purge
+event plain CUSTOM handoff_takeover::sessions_purge_done
 ```
 
 Requirements: `event_socket` listens on a management address reachable from the
@@ -845,8 +931,8 @@ there is no dependency on `mod_esl`.
 |---|---|
 | Counters | `handoff_takeover status` |
 | History | `handoff_takeover list show [json]` |
-| ESL events | `handoff_takeover::takeover_done` / `::takeover_failed` / `::recovery_aborted` / `::sessions_purge` — fields and subscription in §5.5 |
-| ESL transport | `sessions_purge sent to …` / `… failed (timeout)` / `sessions_purge from … result=Ok\|Failed` |
+| ESL events | `handoff_takeover::takeover_done` / `::takeover_failed` / `::recovery_aborted` / `::sessions_purge` / `::sessions_purge_done` — fields and subscription in §5.5 |
+| ESL transport | `sessions_purge to <host>: purged=… failed=…` / `… failed (<err>)` / `sessions_purge from … result=Ok\|Failed` |
 | DEBUG rewrite log | `handoff_takeover debug on` |
 | Core logs | `[CRIT] Duplicate UUID!` — a local duplicate was not purged |
 | Module logs | `purge-all requested`, `cannot purge local ghost`, `row … was not resurrected` |

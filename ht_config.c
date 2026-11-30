@@ -314,29 +314,64 @@ static void ht_config_free_inner(ht_config_t *cfg)
 	free(cfg);
 }
 
-static switch_bool_t ht_profile_has_name(const ht_profile_rules_t *pr, const char *name)
+typedef enum {
+	HT_PROFILE_NONE = -1,
+	HT_PROFILE_VARS = 0,
+	HT_PROFILE_ADDS,
+	HT_PROFILE_REMOVES
+} ht_profile_section_t;
+
+static ht_profile_section_t ht_profile_find_name(const ht_profile_rules_t *pr, const char *name)
 {
 	const ht_rule_t *r;
 
 	for (r = pr->vars; r; r = r->next) {
 		if (!strcmp(r->name, name)) {
-			return SWITCH_TRUE;
+			return HT_PROFILE_VARS;
 		}
 	}
 
 	for (r = pr->adds; r; r = r->next) {
 		if (!strcmp(r->name, name)) {
-			return SWITCH_TRUE;
+			return HT_PROFILE_ADDS;
 		}
 	}
 
 	for (r = pr->removes; r; r = r->next) {
 		if (!strcmp(r->name, name)) {
-			return SWITCH_TRUE;
+			return HT_PROFILE_REMOVES;
 		}
 	}
 
-	return SWITCH_FALSE;
+	return HT_PROFILE_NONE;
+}
+
+static const char *ht_rule_kind_name(ht_rule_kind_t kind)
+{
+	switch (kind) {
+	case HT_RULE_ADD:
+		return "adds";
+	case HT_RULE_REMOVE:
+		return "removes";
+	case HT_RULE_SET:
+	default:
+		return "variables";
+	}
+}
+
+static const char *ht_profile_section_name(ht_profile_section_t sec)
+{
+	switch (sec) {
+	case HT_PROFILE_VARS:
+		return "variables";
+	case HT_PROFILE_ADDS:
+		return "adds";
+	case HT_PROFILE_REMOVES:
+		return "removes";
+	case HT_PROFILE_NONE:
+	default:
+		return "none";
+	}
 }
 
 static void ht_rule_append(ht_rule_t **head, ht_rule_t *rule)
@@ -390,10 +425,38 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 						  HT_CONF_NAME, pr->name, pr->direction, name);
 	}
 
-	if (ht_profile_has_name(pr, name)) {
-		ht_conf_set_err(err, errlen, "profile '%s/%s': duplicate rule for '%s'",
-						pr->name, pr->direction, name);
-		return SWITCH_STATUS_FALSE;
+	/*
+	 * Spec v2 7.8.7: duplicate/conflict policy -- WARNING on load and reload,
+	 * never a load failure (a single bad rule must not disable the whole
+	 * config):
+	 *   - the same name twice in one section: the first rule wins;
+	 *   - <variables> + <adds>/<removes>: <variables> wins;
+	 *   - <adds> + <removes>: allowed (remove runs before add, 7.8.9).
+	 * Sections are parsed in the order variables -> adds -> removes, so a
+	 * <variables> rule is always registered before a conflicting one.
+	 */
+	{
+		ht_profile_section_t seen = ht_profile_find_name(pr, name);
+		switch_bool_t skip = SWITCH_FALSE;
+
+		if (seen != HT_PROFILE_NONE) {
+			skip = SWITCH_TRUE;
+
+			if ((kind == HT_RULE_REMOVE && seen == HT_PROFILE_ADDS) ||
+				(kind == HT_RULE_ADD && seen == HT_PROFILE_REMOVES)) {
+				skip = SWITCH_FALSE;
+			}
+		}
+
+		if (skip) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: %s: profile '%s/%s': duplicate rule for '%s' "
+							  "(section=%s, kept=%s); rule skipped\n",
+							  HT_CONF_NAME, pr->name, pr->direction, name,
+							  ht_rule_kind_name(kind), ht_profile_section_name(seen));
+			cfg->n_skipped++;
+			return SWITCH_STATUS_SUCCESS;
+		}
 	}
 
 	if (kind == HT_RULE_REMOVE) {
@@ -557,6 +620,15 @@ static switch_status_t ht_profile_from_xml(ht_config_t *cfg, switch_xml_t node,
 
 	switch_copy_string(pr->name, name, sizeof(pr->name));
 	switch_copy_string(pr->direction, direction, sizeof(pr->direction));
+	/*
+	 * allow-record-route="true|false" (spec v2 7.6): by default a row with
+	 * sip_invite_record_route is rejected, because the recovered INVITE
+	 * would follow a route set pointing at the source node. With a live
+	 * proxy in the path (route set points at the proxy, not at the FS node)
+	 * the operator can allow the migration explicitly.
+	 */
+	pr->allow_record_route = switch_true(switch_xml_attr(node, "allow-record-route"))
+		? SWITCH_TRUE : SWITCH_FALSE;
 
 	if (!cfg->profiles) {
 		cfg->profiles = pr;
@@ -977,6 +1049,66 @@ static void ht_esl_settings_from_xml(ht_config_t *cfg, switch_xml_t root)
 							  "keeping %d\n", v, cfg->esl_timeout_ms);
 		}
 	}
+
+	/*
+	 * ack-timeout-ms="100..3000": DEADLINE for sessions_purge_done per
+	 * attempt. It is not a sleep: the wait ends as soon as the ack arrives;
+	 * this is only the cap when the source module does not answer. Default
+	 * 1000.
+	 */
+	if ((v = switch_xml_attr(esl, "ack-timeout-ms")) != NULL && !zstr(v)) {
+		int ack_timeout = atoi(v);
+
+		if (ack_timeout >= HT_ESL_ACK_TIMEOUT_MIN && ack_timeout <= HT_ESL_ACK_TIMEOUT_MAX) {
+			cfg->esl_ack_timeout_ms = ack_timeout;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: <esl ack-timeout-ms=\"%s\">: expected %d..%d, "
+							  "keeping %d\n", v, HT_ESL_ACK_TIMEOUT_MIN,
+							  HT_ESL_ACK_TIMEOUT_MAX, cfg->esl_ack_timeout_ms);
+		}
+	}
+
+	/*
+	 * retry="0..5": how many times the CONNECT is repeated when the ESL
+	 * connection cannot be established (transient network/host failure).
+	 * interval-retry="100..5000": pause between connect retries, ms.
+	 * Defaults: 0 and 1000.
+	 */
+	if ((v = switch_xml_attr(esl, "retry")) != NULL && !zstr(v)) {
+		int retry = atoi(v);
+
+		if (retry >= 0 && retry <= HT_ESL_RETRY_MAX) {
+			cfg->esl_retry = retry;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: <esl retry=\"%s\">: expected 0..%d, "
+							  "keeping %d\n", v, HT_ESL_RETRY_MAX, cfg->esl_retry);
+		}
+	}
+
+	if ((v = switch_xml_attr(esl, "interval-retry")) != NULL && !zstr(v)) {
+		int interval = atoi(v);
+
+		if (interval >= HT_ESL_RETRY_INTERVAL_MIN && interval <= HT_ESL_RETRY_INTERVAL_MAX) {
+			cfg->esl_retry_interval_ms = interval;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: <esl interval-retry=\"%s\">: expected %d..%d, "
+							  "keeping %d\n", v, HT_ESL_RETRY_INTERVAL_MIN,
+							  HT_ESL_RETRY_INTERVAL_MAX, cfg->esl_retry_interval_ms);
+		}
+	}
+
+	/*
+	 * ack-lists="true|false" (default true): include the (potentially large,
+	 * up to ~37 KiB) uuids_cleaned/uuids_failed lists in
+	 * sessions_purge_done. When false, the ack carries only the numeric
+	 * cleaned=<n>/failed=<n> counters, which keeps the event small.
+	 */
+	if ((v = switch_xml_attr(esl, "ack-lists")) != NULL && !zstr(v)) {
+		cfg->esl_ack_lists = switch_true(v) ? SWITCH_TRUE : SWITCH_FALSE;
+	}
 }
 
 static switch_status_t ht_config_build(ht_config_t *cfg)
@@ -993,6 +1125,10 @@ static switch_status_t ht_config_build(ht_config_t *cfg)
 	switch_copy_string(cfg->esl_password, "ClueCon", sizeof(cfg->esl_password));
 	cfg->esl_port = 8021;
 	cfg->esl_timeout_ms = 3000;
+	cfg->esl_retry = 0;
+	cfg->esl_retry_interval_ms = HT_ESL_RETRY_INTERVAL_DEF;
+	cfg->esl_ack_timeout_ms = HT_ESL_ACK_TIMEOUT_DEF;
+	cfg->esl_ack_lists = SWITCH_TRUE;
 
 	if (stat(cfg->path, &st) == 0 && st.st_size > HT_SQL_MAX_FILE) {
 		switch_snprintf(cfg->error, sizeof(cfg->error),

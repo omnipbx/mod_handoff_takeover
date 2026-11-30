@@ -47,6 +47,19 @@
  */
 #define HT_TECHNOLOGY "sofia"
 
+/*
+ * Event contract (spec v2 11.2). Every handoff_takeover::* event carries
+ * `schema-version` so a consumer can pin the field set it was written for.
+ */
+#define HT_EVENT_SCHEMA_VERSION "1"
+
+/* CUSTOM event subclasses (spec v2 11.2, 11.2.1) */
+#define HT_EVENT_TAKEOVER_DONE    "handoff_takeover::takeover_done"
+#define HT_EVENT_TAKEOVER_FAILED  "handoff_takeover::takeover_failed"
+#define HT_EVENT_RECOVERY_ABORTED "handoff_takeover::recovery_aborted"
+#define HT_EVENT_SESSIONS_PURGE      "handoff_takeover::sessions_purge"
+#define HT_EVENT_SESSIONS_PURGE_DONE "handoff_takeover::sessions_purge_done"
+
 /* API syntax (spec v2 8) */
 #define HT_TAKEOVER_SYNTAX "<switchs_uuid> [quota] | retry [<uuid>]"
 #define HT_ONE_SYNTAX      "<uuid> [profile]"
@@ -61,6 +74,16 @@
 #define HT_MAX_PROFILES 64
 #define HT_UUID_LEN     37
 #define HT_HOSTNAME_LEN 64
+
+/*
+ * Max uuid entries carried by one event header: the `uuids` request and the
+ * `uuids_cleaned`/`uuids_failed` ack lists. Kept here so both ht_purge.h and
+ * ht_esl.h use one value. Worst-case ack payload is
+ * HT_UUID_CSV_MAX_UUIDS * 37 ~= 37 KiB, which still fits the 64 KiB libesl
+ * packet limit (see spec v2 11.2.1).
+ */
+#define HT_UUID_CSV_MAX_UUIDS 1024
+#define HT_UUID_CSV_MAX_LEN   (HT_UUID_CSV_MAX_UUIDS * HT_UUID_LEN)
 
 /* Configuration and template limits (spec v2 7.8.10, 13) */
 #define HT_TPL_MAX_LEN      4096	/* one template (attribute value) */
@@ -145,6 +168,13 @@ switch_bool_t ht_uuid_filter_match(const ht_uuid_filter_t *f, const char *uuid);
 /* Small shared helpers (implemented in mod_handoff_takeover.c) */
 switch_bool_t ht_valid_uuid(const char *s);
 switch_bool_t ht_parse_quota(const char *s, uint32_t *out);
+
+/*
+ * Create a CUSTOM event with `subclass` and the mandatory schema-version
+ * header (spec v2 11.2). Every module event MUST be created through this
+ * helper so a consumer always sees the version, even for a new event.
+ */
+switch_status_t ht_event_create(switch_event_t **event, const char *subclass);
 void ht_counters_takeover_started(void);
 void ht_counters_takeover_finished(switch_bool_t ok, int recovered, const char *profile);
 

@@ -597,12 +597,18 @@ switch_safe_free(stream.data);
 относятся к переносу (`takeover`), а не к `purge`: `purge` пишет только в
 лог и в отчёт команды.
 
+Заголовок `schema-version` (`1`) добавляется автоматически при создании
+любого события (`ht_event_create()` локально, `ht_esl_event_create()` для
+удалённых ESL-событий), поэтому присутствует и в событиях, которых ещё не
+было на момент написания подписчика.
+
 Подписка (ESL):
 
 ```
 event plain CUSTOM handoff_takeover::takeover_done
 event plain CUSTOM handoff_takeover::takeover_failed
 event plain CUSTOM handoff_takeover::recovery_aborted
+event plain CUSTOM handoff_takeover::sessions_purge_done
 ```
 
 #### 5.5.1. `handoff_takeover::takeover_done`
@@ -694,10 +700,43 @@ recovery-pass; строки возвращаются предыдущему вл
 - иначе — двухфазный purge по списку (сначала пометить все цели и их
   партнёров `suppress_bye`/`process_cdr=false`, потом гасить) в отдельном
   потоке, чтобы не блокировать доставку событий;
-- итог в лог: NOTICE при успехе, WARNING при таймауте/ошибке.
+- итог в лог: NOTICE при успехе, WARNING при таймауте/ошибке;
+- по каждому uuid собирается исход (`found`/`purged`/`timeout`/`failed`), из
+  них формируется ответ `sessions_purge_done` (§5.5.6).
 
 Событие отправляется из `takeover` после успешной переписи metadata и **до**
 recovery-pass; при недоступности источника перенос продолжается.
+
+#### 5.5.6. `handoff_takeover::sessions_purge_done`
+
+Логический ответ источника на `sessions_purge`. Отправляется по **тому же**
+ESL-соединению, на котором пришёл запрос (target заранее подписывается на
+этот подкласс), и дополнительно публикуется локально на источнике; target
+после получения фаерит его локально. Итог: наблюдатель видит один ack
+независимо от того, кто отчитывается.
+
+| Заголовок | Смысл |
+|---|---|
+| `schema-version` | версия схемы события (`1`) |
+| `target` | эхо `target` запроса (узел-исполнитель) |
+| `source` | эхо `source` запроса (узел-источник) |
+| `cleaned` | число реально погашенных на источнике (всегда) |
+| `failed` | число не погашенных: не найдены, ошибка rename или таймаут (всегда) |
+| `uuids_cleaned` | csv uuid погашенных; только при `ack-lists="true"` (по умолчанию) |
+| `uuids_failed` | csv uuid не погашенных; только при `ack-lists="true"` (по умолчанию) |
+
+При `ack-lists="true"` один ack несёт до 1024 uuid суммарно по обоим спискам
+(≈37 КБ), это укладывается в лимит пакета ESL-клиента (64 КБ); списки хранятся
+в куче и освобождаются после обработки. При `ack-lists="false"` (§6.3) списки
+не передаются — остаются только числовые `cleaned`/`failed`, и ack остаётся
+маленьким; target берёт счётчики из этих заголовков.
+
+Target ждёт ack до `ack-timeout-ms` (дедлайн, а не пауза: при приходе ack
+ожидание завершается сразу, happy path — один RTT ≈20 мс). `timeout-ms`
+относится только к connect, а `retry`/`interval-retry` повторяют **только
+connect**; при установленном соединении отсутствие ack не повторяется — purge
+считается невыполненным (§6.3). Если источник недоступен, target публикует ack
+с `uuids_failed` = весь запрошенный список.
 
 ---
 
@@ -717,22 +756,50 @@ recovery-pass; при недоступности источника перено
                 value="sip:mod_sofia@192.168.92.102:$1"
                 url-encode="true"/>
     </variables>
-    <adds>
-      <add name="handoff_source" value="{recovery.hostname}"/>
-    </adds>
     <removes>
       <remove name="sip_recover_via"/>
+      <!-- «переписать целиком»: remove выполняется раньше add -->
+      <remove name="sip_full_route"
+              regexp="^<sip:([0-9.]+);lr>$"
+              value="<sip:$1;lr>"/>
     </removes>
+    <adds>
+      <add name="handoff_source" value="{recovery.hostname}"/>
+      <add name="sip_full_route" value="<sip:192.168.92.102;lr>"/>
+    </adds>
   </profile>
   <profile name="internal" direction="inbound"/>
 </profiles>
 ```
 
 - блок выбирается по `(profile_name, direction)`; `direction` — `inbound`/`outbound`;
-- `<variables>`: `target = regexp ? substitute(old, regexp, value) : value`;
-- `<adds>`: шаблон `{variables.NAME}`, `{variables.NAME[REGEX]}`, `{recovery.FIELD}`;
+- порядок применения: `<variables>` → `<removes>` → `<adds>` (спека §7.8.9);
+- `<variables>`: замена существующего значения,
+  `target = regexp ? substitute(old, regexp, value) : value`;
 - `<removes>`: ALWAYS, CMP (`value`) и REGEXP (`regexp` + `value`);
+- `<adds>`: создание поля по шаблону `{variables.NAME}`,
+  `{variables.NAME[REGEX]}`, `{recovery.FIELD}`; существующее не перезаписывает;
+- `remove X` + `add X` в одном блоке — «переписать X целиком» (удалить и
+  создать заново), в отличие от `<variables>`, который меняет значение на месте;
 - `url-encode="true"` — значение хранится URL-кодированным (§7.8.6 спеки).
+
+Атрибут профиля `allow-record-route="true|false"` (по умолчанию `false`)
+разрешает перенос строк с непустым `sip_invite_record_route` (прокси в
+сигнальном пути); при `true` один раз на профиль пишется NOTICE. Включать
+только если прокси доступен с нового владельца (спека §7.6).
+
+Ограничения на имена (спека §7.8.7):
+
+- в одной секции имя встречается один раз — применяется первое правило,
+  остальные пропускаются;
+- `<variables>` приоритетнее `<adds>`/`<removes>`: при совпадении имени
+  правило из `<adds>`/`<removes>` пропускается;
+- `<adds>` + `<removes>` с одним именем допустимы (это и есть «переписать
+  целиком»);
+- дубли и конфликты **не отключают конфиг**: при `load` и `reload` пишется
+  WARNING `duplicate rule for 'X' (section=…, kept=…)`, счётчик `skipped`
+  растёт. Синтаксические ошибки (битый `regexp`, `<add>` без `value` и т.п.)
+  по-прежнему отключают все правила.
 
 `recovery.metadata` — CDR-носитель: `<adds>` — единственный способ пронести
 CDR-поле, которого нет в metadata; `<removes>` — разрушающая операция.
@@ -765,7 +832,9 @@ metadata и до recovery-pass: **иначе источник продолжае
 
 ```xml
 <settings>
-  <esl user="" password="ClueCon" port="8021" timeout-ms="3000"/>
+  <esl user="" password="ClueCon" port="8021" timeout-ms="3000"
+       retry="0" interval-retry="1000" ack-timeout-ms="1000"
+       ack-lists="true"/>
 </settings>
 ```
 
@@ -774,7 +843,22 @@ metadata и до recovery-pass: **иначе источник продолжае
 | `user` | `""` | пусто → `NULL` (штатный `mod_event_socket` — только пароль) |
 | `password` | `ClueCon` | ESL-пароль |
 | `port` | `8021` | ESL-порт источника |
-| `timeout-ms` | `3000` | connect и ожидание ответа |
+| `timeout-ms` | `3000` | дедлайн **connect** (не ожидание ack) |
+| `retry` | `0` | число дополнительных попыток **connect**, `0..5` |
+| `interval-retry` | `1000` | пауза между попытками connect, мс, `100..5000` |
+| `ack-timeout-ms` | `1000` | дедлайн ожидания ack `sessions_purge_done`, мс, `100..3000` |
+| `ack-lists` | `true` | `true` — включать `uuids_cleaned`/`uuids_failed` в ack; `false` — только числовые `cleaned`/`failed` (маленькое событие) |
+
+Три таймаута независимы:
+
+- `timeout-ms` ограничивает только установление ESL-соединения;
+- `retry`/`interval-retry` повторяют **только connect**; если соединение
+  установлено, но ack не пришёл, повтора нет — источник не ответил в отведённый
+  дедлайн, purge считается невыполненным;
+- `ack-timeout-ms` — дедлайн ожидания ack, а **не** пауза: при приходе ack
+  ожидание завершается сразу (happy path — один RTT, ≈20 мс), при отсутствии
+  ответа ждётся ровно `ack-timeout-ms`, после чего purge считается
+  невыполненным, а перенос продолжается.
 
 Host не задаётся: берётся из `recovery.source_local_ip`. Поле заполняется
 на узле-источнике через `mod_tarantool`:
@@ -794,12 +878,14 @@ Host не задаётся: берётся из `recovery.source_local_ip`. По
 
 #### 6.3.1. Событие `handoff_takeover::sessions_purge`
 
-Событие формирует ESL-коннектор target (`ht_esl_event()` в `ht_esl.c`):
-`esl_event_create_subclass(ESL_EVENT_CUSTOM, "handoff_takeover::sessions_purge")`
-+ `esl_sendevent()`. Источник принимает его через
-`switch_event_bind_removable()` (класс `SWITCH_EVENT_CUSTOM`, подкласс
-`handoff_takeover::sessions_purge`), обработчик — `ht_on_sessions_purge()` в
-`ht_purge.c`; подписка живёт от `load` до `unload`.
+Событие формирует ESL-коннектор target (`ht_esl_sessions_purge()` в
+`ht_esl.c`): `esl_event_create_subclass(ESL_EVENT_CUSTOM,
+"handoff_takeover::sessions_purge")` + `esl_sendevent()`. Источник принимает
+его через `switch_event_bind_removable()` (класс `SWITCH_EVENT_CUSTOM`,
+подкласс `handoff_takeover::sessions_purge`), обработчик —
+`ht_on_sessions_purge()` в `ht_purge.c`; подписка живёт от `load` до `unload`.
+Перед отправкой target подписывается на `sessions_purge_done` и ждёт ack на
+том же соединении (§5.5.6).
 
 | Заголовок | Обязателен | Смысл |
 |---|---|---|
@@ -807,16 +893,18 @@ Host не задаётся: берётся из `recovery.source_local_ip`. По
 | `source` | да | `$${switchs_uuid}` узла-источника; должен совпасть с локальным, иначе событие игнорируется (DEBUG) |
 | `uuids` | да | csv uuid сессий, которые надо погасить; пустой → событие игнорируется |
 
-Обработка: двухфазный `ht_uuid_kill_list()` в отдельном detached-потоке
+Обработка: двухфазный purge по списку в отдельном detached-потоке
 (сначала пометить все цели и их партнёров `suppress_bye`/`process_cdr=false`,
 затем погасить), чтобы не блокировать доставку событий. Итог пишется в лог:
 NOTICE `sessions_purge from <target>: requested=… purged=… result=Ok` или
-WARNING при таймауте/ошибке.
+WARNING при таймауте/ошибке. Затем источник публикует `sessions_purge_done`
+(`uuids_cleaned`/`uuids_failed`) — по тому же соединению и локально.
 
 Подписка для внешнего наблюдателя (ESL):
 
 ```
 event plain CUSTOM handoff_takeover::sessions_purge
+event plain CUSTOM handoff_takeover::sessions_purge_done
 ```
 
 Требования: `event_socket` слушает на management-адресе, доступном с
@@ -832,8 +920,8 @@ target; ACL/пароль обязательны (иначе возможно н�
 |---|---|
 | Счётчики | `handoff_takeover status` |
 | История | `handoff_takeover list show [json]` |
-| ESL-события | `handoff_takeover::takeover_done` / `::takeover_failed` / `::recovery_aborted` / `::sessions_purge` — поля и подписка в §5.5 |
-| Транспорт ESL | `sessions_purge sent to …` / `… failed (timeout)` / `sessions_purge from … result=Ok\|Failed` |
+| ESL-события | `handoff_takeover::takeover_done` / `::takeover_failed` / `::recovery_aborted` / `::sessions_purge` / `::sessions_purge_done` — поля и подписка в §5.5 |
+| Транспорт ESL | `sessions_purge to <host>: purged=… failed=…` / `… failed (<err>)` / `sessions_purge from … result=Ok\|Failed` |
 | DEBUG-лог переписи | `handoff_takeover debug on` |
 | Логи ядра | `[CRIT] Duplicate UUID!` — не погашен локальный дубль |
 | Логи модуля | `purge-all requested`, `cannot purge local ghost`, `row … was not resurrected` |

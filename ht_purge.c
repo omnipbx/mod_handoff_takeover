@@ -19,6 +19,8 @@
 #include "mod_handoff_takeover.h"
 #include "ht_sessions.h"
 #include "ht_purge.h"
+#include "ht_recover.h"
+#include "ht_config.h"
 
 /*
  * Pick a temporary uuid that is guaranteed to be absent from session_table.
@@ -265,7 +267,16 @@ static int ht_purge_collect(const char *const *uuids, int n,
 	return m;
 }
 
-switch_status_t ht_uuid_kill_list(const char *const *uuids, int n, ht_purge_report_t *rep)
+/*
+ * Core of the purge: kills the list and, when the lists are non-NULL, records
+ * each uuid as cleaned (found and extinguished) or failed (absent, rename
+ * error or timeout) for the sessions_purge_done ack. The lists grow on demand
+ * (ht_uuid_csv_t), so a full 1024-uuid batch is reported without truncation.
+ */
+static switch_status_t ht_purge_kill_list_ex(const char *const *uuids, int n,
+											 ht_purge_report_t *rep,
+											 ht_uuid_csv_t *cleaned,
+											 ht_uuid_csv_t *failed)
 {
 	ht_purge_report_t local;
 	switch_cache_db_handle_t *db = NULL;
@@ -321,9 +332,26 @@ switch_status_t ht_uuid_kill_list(const char *const *uuids, int n, ht_purge_repo
 		switch_core_session_rwunlock(session);
 	}
 
-	/* Phase 2: kill one by one. */
+	/* Phase 2: kill one by one and classify the outcome. */
 	for (i = 0; i < m; i++) {
-		if (ht_purge_one(db, list[i], HT_PURGE_TIMEOUT_MS, rep) != SWITCH_STATUS_SUCCESS) {
+		switch_core_session_t *probe;
+		switch_bool_t present = SWITCH_FALSE;
+
+		if ((probe = switch_core_session_locate(list[i]))) {
+			present = SWITCH_TRUE;
+			switch_core_session_rwunlock(probe);
+		}
+
+		if (!present) {
+			/* not found on this node: nothing was extinguished */
+			ht_uuid_csv_add(failed, list[i]);
+			continue;
+		}
+
+		if (ht_purge_one(db, list[i], HT_PURGE_TIMEOUT_MS, rep) == SWITCH_STATUS_SUCCESS) {
+			ht_uuid_csv_add(cleaned, list[i]);
+		} else {
+			ht_uuid_csv_add(failed, list[i]);
 			status = SWITCH_STATUS_FALSE;
 		}
 	}
@@ -337,7 +365,13 @@ switch_status_t ht_uuid_kill_list(const char *const *uuids, int n, ht_purge_repo
 	return status;
 }
 
-switch_status_t ht_uuid_kill_csv(const char *csv, ht_purge_report_t *rep)
+switch_status_t ht_uuid_kill_list(const char *const *uuids, int n, ht_purge_report_t *rep)
+{
+	return ht_purge_kill_list_ex(uuids, n, rep, NULL, NULL);
+}
+
+static switch_status_t ht_purge_kill_csv_ex(const char *csv, ht_purge_report_t *rep,
+											ht_uuid_csv_t *cleaned, ht_uuid_csv_t *failed)
 {
 	ht_purge_report_t local;
 	char *buf = NULL;
@@ -380,10 +414,16 @@ switch_status_t ht_uuid_kill_csv(const char *csv, ht_purge_report_t *rep)
 		argv[i] = p;
 	}
 
-	status = ht_uuid_kill_list((const char *const *) argv, (int) n, rep);
+	status = ht_purge_kill_list_ex((const char *const *) argv, (int) n, rep,
+								   cleaned, failed);
 	free(buf);
 
 	return status;
+}
+
+switch_status_t ht_uuid_kill_csv(const char *csv, ht_purge_report_t *rep)
+{
+	return ht_purge_kill_csv_ex(csv, rep, NULL, NULL);
 }
 
 switch_status_t ht_uuid_kill(const char *uuid, ht_purge_report_t *rep)
@@ -455,17 +495,48 @@ static switch_event_node_t *ht_sessions_purge_node = NULL;
 struct ht_purge_job {
 	char *csv;
 	char target[64];
+	char source[64];
+	switch_bool_t ack_lists;	/* include uuids_cleaned/uuids_failed in the ack */
 };
+
+/*
+ * Publish handoff_takeover::sessions_purge_done locally on the source
+ * (spec v2 11.2.1). The target receives the same event over ESL and re-fires
+ * it on its own node, so both sides report one uniform ack.
+ */
+static void ht_purge_fire_done(const char *source, const char *target,
+							   const char *cleaned, const char *failed,
+							   int n_cleaned, int n_failed, switch_bool_t include_lists)
+{
+	switch_event_t *event = NULL;
+
+	if (ht_event_create(&event, HT_EVENT_SESSIONS_PURGE_DONE) == SWITCH_STATUS_SUCCESS) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+
+		/* ack-lists=false keeps the event small: counters only. */
+		if (include_lists) {
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_cleaned", switch_str_nil(cleaned));
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_failed", switch_str_nil(failed));
+		}
+
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "cleaned", "%d", n_cleaned);
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "failed", "%d", n_failed);
+		switch_event_fire(&event);
+	}
+}
 
 static void *SWITCH_THREAD_FUNC ht_purge_job_run(switch_thread_t *thread, void *obj)
 {
 	struct ht_purge_job *job = (struct ht_purge_job *) obj;
 	ht_purge_report_t rep;
 	switch_status_t status;
+	ht_uuid_csv_t cleaned = { 0 };
+	ht_uuid_csv_t failed = { 0 };
 
 	(void) thread;
 
-	status = ht_uuid_kill_csv(job->csv, &rep);
+	status = ht_purge_kill_csv_ex(job->csv, &rep, &cleaned, &failed);
 
 	switch_log_printf(SWITCH_CHANNEL_LOG,
 					  status == SWITCH_STATUS_SUCCESS ? SWITCH_LOG_NOTICE : SWITCH_LOG_WARNING,
@@ -475,6 +546,11 @@ static void *SWITCH_THREAD_FUNC ht_purge_job_run(switch_thread_t *thread, void *
 					  rep.purged, rep.timeouts, rep.failed,
 					  status == SWITCH_STATUS_SUCCESS ? "Ok" : "Failed");
 
+	ht_purge_fire_done(job->source, job->target, cleaned.buf, failed.buf,
+					   cleaned.n, failed.n, job->ack_lists);
+
+	ht_uuid_csv_free(&cleaned);
+	ht_uuid_csv_free(&failed);
 	free(job->csv);
 	free(job);
 
@@ -521,15 +597,26 @@ static void ht_on_sessions_purge(switch_event_t *event)
 	}
 
 	switch_copy_string(job->target, switch_str_nil(target), sizeof(job->target));
+	switch_copy_string(job->source, switch_str_nil(src), sizeof(job->source));
+	job->ack_lists = SWITCH_TRUE;
+
+	{
+		const ht_config_t *cfg = ht_config_acquire();
+
+		if (cfg) {
+			job->ack_lists = cfg->esl_ack_lists;
+			ht_config_release(cfg);
+		}
+	}
 
 	/*
 	 * kill_list may wait up to HT_PURGE_TIMEOUT_MS per uuid: never block the
 	 * event delivery thread. Run it detached.
 	 */
-	if (ht_globals.pool) {
-		switch_threadattr_create(&thd_attr, ht_globals.pool);
-		switch_threadattr_detach_set(thd_attr, 1);
-
+	if (ht_globals.pool &&
+		switch_threadattr_create(&thd_attr, ht_globals.pool) == SWITCH_STATUS_SUCCESS &&
+		thd_attr &&
+		switch_threadattr_detach_set(thd_attr, 1) == SWITCH_STATUS_SUCCESS) {
 		if (switch_thread_create(&thread, thd_attr, ht_purge_job_run, job,
 								 ht_globals.pool) == SWITCH_STATUS_SUCCESS) {
 			return;

@@ -48,7 +48,7 @@
 #define HT_PURGE_POLL_MS    50
 
 /* Upper bound of a purge list (API csv or a sessions_purge event). */
-#define HT_PURGE_MAX_UUIDS  1024
+#define HT_PURGE_MAX_UUIDS  HT_UUID_CSV_MAX_UUIDS
 
 typedef struct ht_purge_report {
 	int requested;				/* uuids asked for (1, or snapshot size) */

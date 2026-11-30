@@ -79,6 +79,9 @@ void ht_uuid_csv_add(ht_uuid_csv_t *csv, const char *uuid)
 		tmp = realloc(csv->buf, cap);
 
 		if (!tmp) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: uuid list: out of memory, dropping %s "
+							  "from the reported set\n", uuid);
 			return;
 		}
 
@@ -719,14 +722,38 @@ static switch_status_t ht_rewrite_metadata(char *meta,
 		goto fail;
 	}
 
+	direction = switch_xml_txt(switch_xml_child(variables, "direction"));
+
+	/*
+	 * Spec v2 7.6/7.8.2: rules are selected by (recovery.profile_name column,
+	 * metadata direction). allow-record-route="true" in the profile lets a
+	 * row with sip_invite_record_route through (a live proxy stays in the
+	 * signaling path); the default rejects it, because the recovered INVITE
+	 * would follow a route set pointing at the source node.
+	 */
+	rules = zstr(direction) ? NULL : ht_config_find(cfg, profile_column, direction);
+
 	x = switch_xml_child(variables, "sip_invite_record_route");
 
 	if (x && !zstr(switch_xml_txt(x))) {
-		*reason = "sip_invite_record_route is set (proxy in the signaling path)";
-		goto fail;
-	}
+		if (!(rules && rules->allow_record_route)) {
+			*reason = "sip_invite_record_route is set (proxy in the signaling path)";
+			goto fail;
+		}
 
-	direction = switch_xml_txt(switch_xml_child(variables, "direction"));
+		{
+			char key[HT_PROFILE_LEN + HT_DIRECTION_LEN + 8];
+
+			switch_snprintf(key, sizeof(key), "R/%s/%s", profile_column, direction);
+
+			if (ht_pass_first(seen, key)) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+								  "handoff_takeover: profile=%s dir=%s: "
+								  "sip_invite_record_route allowed by allow-record-route\n",
+								  profile_column, direction);
+			}
+		}
+	}
 
 	/*
 	 * Spec v2 7.8.2: recovery.profile_name (column) vs recovery_profile_name
@@ -838,7 +865,7 @@ static switch_status_t ht_rewrite_metadata(char *meta,
 							  "handoff_takeover: profile=%s: metadata has no <direction>, "
 							  "variable rules are not applied\n", profile_column);
 		}
-	} else if (!(rules = ht_config_find(cfg, profile_column, direction))) {
+	} else if (!rules) {
 		char key[HT_PROFILE_LEN + HT_DIRECTION_LEN + 8];
 
 		switch_snprintf(key, sizeof(key), "M/%s/%s", profile_column, direction);
@@ -849,16 +876,26 @@ static switch_status_t ht_rewrite_metadata(char *meta,
 							  "block, variable rules are not applied\n", profile_column, direction);
 		}
 	} else {
+		/*
+		 * Spec v2 7.8.9: <variables> -> <removes> -> <adds>.
+		 *
+		 * <removes> runs before <adds> so that `remove X` + `add X` in the
+		 * same block means "rewrite the field from scratch" (the add
+		 * template is evaluated on the cleared tree). <variables> stays
+		 * first: it rewrites an existing value in place and wins over
+		 * <adds>/<removes> on a name collision -- the config loader skips
+		 * the conflicting rule with a WARNING (spec v2 7.8.7).
+		 */
 		for (r = rules->vars; r; r = r->next) {
 			ht_apply_set_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
 		}
 
-		for (r = rules->adds; r; r = r->next) {
-			ht_apply_add_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
-		}
-
 		for (r = rules->removes; r; r = r->next) {
 			ht_apply_remove_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
+		}
+
+		for (r = rules->adds; r; r = r->next) {
+			ht_apply_add_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
 		}
 	}
 
@@ -898,29 +935,66 @@ static void ht_cleanup_source_rows(switch_cache_db_handle_t *db, const char *uui
 }
 
 /*
+ * Publish handoff_takeover::sessions_purge_done on this node (spec v2 11.2.1).
+ * The same event travels back over ESL from the source; the target re-fires it
+ * locally so a consumer sees one uniform ack regardless of who reports.
+ */
+static void ht_fire_purge_done(const char *source, const char *target,
+							   const char *cleaned, const char *failed,
+							   int n_cleaned, int n_failed, switch_bool_t include_lists)
+{
+	switch_event_t *event = NULL;
+
+	if (ht_event_create(&event, HT_EVENT_SESSIONS_PURGE_DONE) == SWITCH_STATUS_SUCCESS) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+
+		/* ack-lists=false keeps the event small: counters only. */
+		if (include_lists) {
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_cleaned", switch_str_nil(cleaned));
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_failed", switch_str_nil(failed));
+		}
+
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "cleaned", "%d", n_cleaned);
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "failed", "%d", n_failed);
+		switch_event_fire(&event);
+	}
+}
+
+/*
  * Ask the source node to drop its live copies of the moved sessions
  * (spec v2 11.2). Without it the source keeps relaying RTP and its hangup
  * deletes the recovery row for EVERY node. Best effort: a timeout does not
  * stop the transfer, because the normal failure case is a dead source.
+ *
+ * The source answers with sessions_purge_done over the same ESL connection
+ * (uuids_cleaned / uuids_failed). On a timeout we do not know the outcome, so
+ * every uuid is reported as failed and the ack is still published locally.
  */
 static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
-								   const char *source_uuid, const char *csv)
+								   const char *source_uuid, const char *csv, int requested)
 {
 	ht_esl_cfg_t ecfg;
-	ht_esl_result_t res;
+	ht_esl_result_t res = { 0 };
 	switch_status_t status;
+	switch_time_t started;
 
 	if (zstr(host) || zstr(csv)) {
 		return;
 	}
 
 	memset(&ecfg, 0, sizeof(ecfg));
+	ecfg.ack_lists = SWITCH_TRUE;
 
 	if (cfg) {
 		switch_copy_string(ecfg.user, cfg->esl_user, sizeof(ecfg.user));
 		switch_copy_string(ecfg.password, cfg->esl_password, sizeof(ecfg.password));
 		ecfg.port = cfg->esl_port;
 		ecfg.timeout_ms = cfg->esl_timeout_ms;
+		ecfg.retry = cfg->esl_retry;
+		ecfg.retry_interval_ms = cfg->esl_retry_interval_ms;
+		ecfg.ack_timeout_ms = cfg->esl_ack_timeout_ms;
+		ecfg.ack_lists = cfg->esl_ack_lists;
 	}
 
 	if (ecfg.port == 0) {
@@ -931,26 +1005,43 @@ static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
 		ecfg.timeout_ms = 3000;
 	}
 
+	if (ecfg.retry_interval_ms <= 0) {
+		ecfg.retry_interval_ms = HT_ESL_RETRY_INTERVAL_DEF;
+	}
+
+	if (ecfg.ack_timeout_ms <= 0) {
+		ecfg.ack_timeout_ms = HT_ESL_ACK_TIMEOUT_DEF;
+	}
+
 	if (zstr(ecfg.password)) {
 		switch_copy_string(ecfg.password, "ClueCon", sizeof(ecfg.password));
 	}
 
+	started = switch_micro_time_now();
 	status = ht_esl_sessions_purge(host, &ecfg, source_uuid, ht_globals.switchs_uuid, csv, &res);
 
-	HT_DEBUG("handoff_takeover: switchs_uuid=%s source=%s:%d result=%s\n",
+	HT_DEBUG("handoff_takeover: switchs_uuid=%s source=%s:%d result=%s took=%dms\n",
 			 switch_str_nil(source_uuid), host, (int) ecfg.port,
-			 status == SWITCH_STATUS_SUCCESS ? "Ok" : "Failed");
+			 status == SWITCH_STATUS_SUCCESS ? "Ok" : "Failed",
+			 (int) ((switch_micro_time_now() - started) / 1000));
 
 	if (status == SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-						  "handoff_takeover: sessions_purge sent to %s:%d: %s\n",
-						  host, (int) ecfg.port, csv);
+						  "handoff_takeover: sessions_purge to %s:%d: purged=%d failed=%d\n",
+						  host, (int) ecfg.port, res.purged, res.failed);
+		ht_fire_purge_done(source_uuid, ht_globals.switchs_uuid,
+						   res.uuids_cleaned, res.uuids_failed,
+						   res.purged, res.failed, ecfg.ack_lists);
 	} else {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-						  "handoff_takeover: sessions_purge to %s:%d failed (%s); "
+						  "handoff_takeover: sessions_purge to %s:%d not confirmed (%s); "
 						  "the source keeps its sessions, continuing\n",
 						  host, (int) ecfg.port, switch_str_nil(res.error));
+		ht_fire_purge_done(source_uuid, ht_globals.switchs_uuid, "", csv,
+						   0, requested, ecfg.ack_lists);
 	}
+
+	ht_esl_result_free(&res);
 }
 
 switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filter_t *filter,
@@ -1171,7 +1262,7 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 							  "ask the source to purge %d session(s)\n",
 							  profile_name, purge_csv.n);
 		} else {
-			ht_notify_source_purge(cfg, src_host, src_uuid, purge_csv.buf);
+			ht_notify_source_purge(cfg, src_host, src_uuid, purge_csv.buf, purge_csv.n);
 		}
 	}
 

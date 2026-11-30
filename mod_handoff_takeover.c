@@ -96,6 +96,23 @@ switch_bool_t ht_parse_quota(const char *s, uint32_t *out)
 	return SWITCH_TRUE;
 }
 
+switch_status_t ht_event_create(switch_event_t **event, const char *subclass)
+{
+	switch_status_t status;
+
+	if (!event || zstr(subclass)) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	status = switch_event_create_subclass(event, SWITCH_EVENT_CUSTOM, subclass);
+	if (status == SWITCH_STATUS_SUCCESS) {
+		switch_event_add_header_string(*event, SWITCH_STACK_BOTTOM,
+									   "schema-version", HT_EVENT_SCHEMA_VERSION);
+	}
+
+	return status;
+}
+
 /*
 	* uuid scope of a recovery pass (spec v2 6.2, 8.2). A NULL filter keeps the
 	* pre-existing behaviour of a full takeover: every claimed row of the

@@ -92,8 +92,7 @@ static void ht_fire_event(const char *source, const char *target,
 	switch_event_t *event = NULL;
 	int failed = fail_csv ? fail_csv->n : 0;
 
-	if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM,
-									 "handoff_takeover::takeover_done") == SWITCH_STATUS_SUCCESS) {
+	if (ht_event_create(&event, HT_EVENT_TAKEOVER_DONE) == SWITCH_STATUS_SUCCESS) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", ok ? "ok" : "fail");
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
@@ -112,8 +111,7 @@ static void ht_fire_event(const char *source, const char *target,
 	}
 
 	if (failed > 0 &&
-		switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM,
-									 "handoff_takeover::takeover_failed") == SWITCH_STATUS_SUCCESS) {
+		ht_event_create(&event, HT_EVENT_TAKEOVER_FAILED) == SWITCH_STATUS_SUCCESS) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "failed", "%d", failed);

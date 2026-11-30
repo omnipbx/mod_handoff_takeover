@@ -108,8 +108,7 @@ int ht_recovery_rollback(switch_cache_db_handle_t *db, const char *reason)
 	switch_safe_free(sql);
 
   notify:
-	if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM,
-									 "handoff_takeover::recovery_aborted") == SWITCH_STATUS_SUCCESS) {
+	if (ht_event_create(&event, HT_EVENT_RECOVERY_ABORTED) == SWITCH_STATUS_SUCCESS) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result",
 									   result < 0 ? "fail" : "ok");
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "reason",

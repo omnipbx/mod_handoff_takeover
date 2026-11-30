@@ -27,6 +27,14 @@
       <remove name="X" value="V"/>                only when plain value == V
       <remove name="X" regexp="R" value="V"/>     only when substitute(old,R,V) == old
 
+    Application order (spec v2 7.8.9): <variables> -> <removes> -> <adds>.
+    So `remove X` + `add X` in one block means "rewrite X from scratch":
+    <removes> deletes the field and <adds> creates it again. A name may
+    appear only once per section; <variables> wins over <adds>/<removes>.
+    Duplicates and conflicts never disable the config: a WARNING
+    `duplicate rule for 'X' (section=..., kept=...)` is logged at load and
+    reload, and the rule is skipped (the `skipped` counter grows).
+
     url-encode="true" means: stored metadata value is URL-decoded before
     matching and the new value is URL-encoded before writing. `value` in
     this file is always PLAIN text. XML escaping (< > &) is still
@@ -51,6 +59,10 @@
     the handoff_takeover::sessions_purge event; without it the source keeps
     relaying RTP and its hangup deletes the recovery row for every node.
 
+    The source answers with handoff_takeover::sessions_purge_done on the SAME
+    connection (uuids_cleaned / uuids_failed); the target re-fires that event
+    locally. On a delivery/ack failure the request is repeated.
+
     The ESL host is NOT configured here: it is read from
     recovery.source_local_ip (mod_tarantool <addField> fills it on INSERT on
     the source node). Only the port/user/password/timeout are global.
@@ -58,23 +70,50 @@
       user=""        -> NULL (stock mod_event_socket authenticates by password)
       password       -> default ClueCon
       port           -> default 8021
-      timeout-ms     -> default 3000 (connect AND reply wait)
+      timeout-ms      -> default 3000 ms; CONNECT deadline only
+      retry           -> 0..5, default 0; extra CONNECT attempts after a
+                         failed connect (an ack timeout is never retried)
+      interval-retry  -> 100..5000 ms, default 1000; pause between CONNECT
+                         attempts
+      ack-timeout-ms  -> 100..3000 ms, default 1000; DEADLINE for the
+                         sessions_purge_done ack on an established connection.
+                         It is not a sleep: the wait ends as soon as the ack
+                         arrives (happy path is one RTT, ~20 ms). If the source
+                         module does not answer within this window the purge is
+                         treated as NOT performed.
+      ack-lists       -> true|false, default true; include the uuids_cleaned /
+                         uuids_failed lists in sessions_purge_done. Set false
+                         to keep the event small: it then carries only the
+                         numeric cleaned=<n> and failed=<n> counters.
   -->
   <settings>
-    <esl user="" password="ClueCon" port="8021" timeout-ms="3000"/>
+    <esl user="" password="ClueCon" port="8021" timeout-ms="3000"
+         retry="0" interval-retry="1000" ack-timeout-ms="1000"
+         ack-lists="false"/>
     <ports policy="check" probe="true"/>
   </settings>
 
   <profiles>
+    <!--
+      allow-record-route="true|false" (default false) lets a profile carry
+      sessions whose metadata has sip_invite_record_route set (a proxy such as
+      Kamailio/OpenSIPS sits in the signalling path). By default such a session
+      is skipped: the recovery INVITE would send Record-Route/Route headers
+      pointing at the OLD node, which is wrong after a takeover. Enable it only
+      when the proxy is reachable from the new owner and its route set is valid
+      cluster-wide; a NOTICE is logged once per profile when it is used.
+    -->
     <!-- outbound (b-leg): the source Via is saved as sip_recover_via and
          reused in the recovery INVITE, leaking the source node address. -->
-    <profile name="internal" direction="outbound">
+    <profile name="internal" direction="outbound" allow-record-route="false">
       <removes>
         <remove name="sip_recover_via"/>
       </removes>
 
       <!--
-        Examples (disabled):
+        Examples (disabled). Only ONE <variables>, ONE <removes> and ONE
+        <adds> per profile: the parser reads the first element of each name,
+        extra copies are ignored.
 
         <variables>
           <variable name="sofia_profile_url"
@@ -83,16 +122,18 @@
                     url-encode="true"/>
         </variables>
 
-        <adds>
-          <add name="handoff_source" value="{recovery.hostname}"/>
-          <add name="handoff_from" value="{variables.from_user[^(\d{10})$]}"/>
-        </adds>
-
         <removes>
+          <remove name="sip_recover_via"/>
           <remove name="sip_full_route"
                   regexp="^<sip:([0-9.]+);lr>$"
                   value="<sip:$1;lr>"/>
         </removes>
+
+        <adds>
+          <add name="handoff_source" value="{recovery.hostname}"/>
+          <add name="handoff_from" value="{variables.from_user[^(\d{10})$]}"/>
+          <add name="sip_full_route" value="<sip:192.168.92.102;lr>"/>
+        </adds>
       -->
     </profile>
 
