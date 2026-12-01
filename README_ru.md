@@ -740,6 +740,69 @@ connect**; при установленном соединении отсутст
 
 ---
 
+#### 5.5.7. Матрица событий и заголовков
+
+Карта для инсталлятора и потребителей ESL: какой заголовок несёт каждое
+событие `handoff_takeover::*`. `✓` — присутствует, `—` — не используется.
+`schema-version` есть у всех событий: он добавляется централизованно
+(`ht_event_create()` локально, `ht_esl_event_create()` для удалённого события).
+
+| Заголовок | takeover_done | takeover_failed | recovery_aborted | sessions_purge (запрос) | sessions_purge_done (ack) |
+|---|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (строка) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `result` (строка: `ok`/`fail`) | ✓ | — | ✓ | — | — |
+| `reason` (строка) | — | — | ✓ | — | — |
+| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
+| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
+| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — |
+| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — |
+| `claimed` (число) | ✓ | — | — | — | — |
+| `recovered` (число) | ✓ | — | — | — | — |
+| `verified` (число) | ✓ | ✓ | — | — | — |
+| `failed` (число) | ✓ | ✓ | — | — | ✓ |
+| `cleaned` (число) | — | — | — | — | ✓ |
+| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — |
+| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — |
+| `duration-ms` (число) | ✓ | — | — | — | — |
+| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ |
+| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ |
+
+¹ только при `ack-lists="true"` (по умолчанию, §6.3). При `false` списки не
+передаются, остаются числовые `cleaned`/`failed`.
+
+Типы: 
+- ² `uuid` — один uuid (узла/сессии); 
+- ³ `uuids` — список uuid через запятую;
+- `число` — целое;
+-  `строка` — текст.
+
+Примечания:
+
+- `failed` — числовой счётчик в `takeover_done`, `takeover_failed` и
+  `sessions_purge_done`; списки разные: `failed-uuids` (takeover) против
+  `uuids_failed` (ack).
+- `uuids` в `sessions_purge` — **входной** список на гашение; в
+  `takeover_done`/`takeover_failed` — verified-сессии.
+- `source-switchs-uuid` в `takeover_done` дублирует `source` (совместимость).
+- `switchs-uuid` (через дефис) есть только в `recovery_aborted` — локальный
+  идентификатор узла; не путать с `source-switchs-uuid`.
+
+Лимиты размеров списков:
+
+| Событие | Списки | Лимит |
+|---|---|---|
+| `takeover_done` / `takeover_failed` | `uuids`, `failed-uuids` | нет явного cap; ограничено `HT_MAX_ROWS`=4096 на профиль × `HT_MAX_PROFILES`=64 |
+| `sessions_purge` | `uuids` | `HT_PURGE_MAX_UUIDS` = 1024 (входящий) |
+| `sessions_purge_done` | `uuids_cleaned`, `uuids_failed` | `HT_UUID_CSV_MAX_UUIDS` = 1024 (суммарно по обоим) |
+
+Где формируются: `takeover_done`/`takeover_failed` —
+[`ht_fire_event()`](ht_claim.c:87); `recovery_aborted` —
+[`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` —
+[`ht_esl_purge_once()`](ht_esl.c:317); `sessions_purge_done` —
+[`ht_fire_purge_done()`](ht_recover.c:939) и [`ht_purge_fire_done()`](ht_purge.c:505).
+
+---
+
 ## 6. Конфигурация
 
 Файл: `conf/autoload_configs/handoff_takeover.conf.xml` (читается напрямую

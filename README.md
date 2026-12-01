@@ -750,6 +750,69 @@ not performed (§6.3). If the source is unreachable, the target fires an ack wit
 
 ---
 
+#### 5.5.7. Events vs headers matrix
+
+A map for installers and ESL consumers: which header each
+`handoff_takeover::*` event carries. `✓` — present, `—` — not used.
+`schema-version` is present on every event: it is added centrally
+(`ht_event_create()` locally, `ht_esl_event_create()` for the remote event).
+
+| Header | takeover_done | takeover_failed | recovery_aborted | sessions_purge (request) | sessions_purge_done (ack) |
+|---|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (string) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `result` (string: `ok`/`fail`) | ✓ | — | ✓ | — | — |
+| `reason` (string) | — | — | ✓ | — | — |
+| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
+| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
+| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — |
+| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — |
+| `claimed` (number) | ✓ | — | — | — | — |
+| `recovered` (number) | ✓ | — | — | — | — |
+| `verified` (number) | ✓ | ✓ | — | — | — |
+| `failed` (number) | ✓ | ✓ | — | — | ✓ |
+| `cleaned` (number) | — | — | — | — | ✓ |
+| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — |
+| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — |
+| `duration-ms` (number) | ✓ | — | — | — | — |
+| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ |
+| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ |
+
+¹ only with `ack-lists="true"` (default, §6.3). With `false` the lists are
+omitted and only the numeric `cleaned`/`failed` counters remain.
+
+Types:
+- ² `uuid` — a single uuid (node/session); 
+- ³ `uuids` — a comma-separated uuid list; 
+- `number` — integer;
+- `string` — text.
+
+Notes:
+
+- `failed` is a numeric counter in `takeover_done`, `takeover_failed` and
+  `sessions_purge_done`; the lists differ: `failed-uuids` (takeover) vs
+  `uuids_failed` (ack).
+- `uuids` in `sessions_purge` is the **input** purge list; in
+  `takeover_done`/`takeover_failed` it lists verified sessions.
+- `source-switchs-uuid` in `takeover_done` duplicates `source` (compatibility).
+- `switchs-uuid` (hyphenated) exists only in `recovery_aborted` — the local node
+  id; do not confuse it with `source-switchs-uuid`.
+
+List size limits:
+
+| Event | Lists | Limit |
+|---|---|---|
+| `takeover_done` / `takeover_failed` | `uuids`, `failed-uuids` | no explicit cap; bounded by `HT_MAX_ROWS`=4096 per profile × `HT_MAX_PROFILES`=64 |
+| `sessions_purge` | `uuids` | `HT_PURGE_MAX_UUIDS` = 1024 (incoming) |
+| `sessions_purge_done` | `uuids_cleaned`, `uuids_failed` | `HT_UUID_CSV_MAX_UUIDS` = 1024 (both lists combined) |
+
+Where they are produced: `takeover_done`/`takeover_failed` —
+[`ht_fire_event()`](ht_claim.c:87); `recovery_aborted` —
+[`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` —
+[`ht_esl_purge_once()`](ht_esl.c:317); `sessions_purge_done` —
+[`ht_fire_purge_done()`](ht_recover.c:939) and [`ht_purge_fire_done()`](ht_purge.c:505).
+
+---
+
 ## 6. Configuration
 
 File: `conf/autoload_configs/handoff_takeover.conf.xml` (read directly via
