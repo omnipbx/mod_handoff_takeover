@@ -550,7 +550,7 @@ switch_status_t ht_esl_sessions_purge(const char *host, const ht_esl_cfg_t *cfg,
 		}
 
 		/*
-		 * retry/interval-retry are CONNECT retries: a transient network or
+		 * retry/retry-interval-ms are CONNECT retries: a transient network or
 		 * host failure. Once connected, an ack timeout is not retried (the
 		 * source module did not answer within ack-timeout-ms).
 		 */

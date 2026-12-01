@@ -730,6 +730,7 @@ which node reports.
 | `schema-version` | event schema version (`1`) |
 | `target` | echo of the request `target` (executor node) |
 | `source` | echo of the request `source` (source node) |
+| `result` | `ok` — a real ack from the source; `fail connect` — connect failed; `no response` — connected but no ack within `ack-timeout-ms` |
 | `cleaned` | number actually purged on the source (always) |
 | `failed` | number not purged: absent, rename error or timeout (always) |
 | `uuids_cleaned` | csv of uuids purged; only with `ack-lists="true"` (default) |
@@ -743,10 +744,23 @@ ack stays small; the target takes the counters from these headers.
 
 The target waits for the ack up to `ack-timeout-ms` (a deadline, not a sleep:
 the wait ends as soon as the ack arrives, happy path is one RTT ≈20 ms).
-`timeout-ms` bounds only connect, and `retry`/`interval-retry` retry **connect
+`timeout-ms` bounds only connect, and `retry`/`retry-interval-ms` retry **connect
 only**; once connected, a missing ack is not retried — the purge is treated as
-not performed (§6.3). If the source is unreachable, the target fires an ack with
-`uuids_failed` equal to the whole requested list.
+not performed (§6.3).
+
+**Real vs synthetic ack.** The normal `sessions_purge_done` is produced by the
+source (`result=ok`). When the source is unreachable no ack can arrive, so the
+target publishes a **synthetic** ack with `cleaned=0`, `failed=requested`,
+`uuids_failed` equal to the whole request and `result`:
+
+| `result` | When |
+|---|---|
+| `ok` | the source answered with its own `sessions_purge_done` |
+| `fail connect` | connect failed after `retry` attempts (or `source_local_ip` is empty) |
+| `no response` | connected, but no ack within `ack-timeout-ms` |
+
+In both failure cases the target also fires `handoff_takeover::source_unreachable`
+(§5.5.8).
 
 ---
 
@@ -757,32 +771,35 @@ A map for installers and ESL consumers: which header each
 `schema-version` is present on every event: it is added centrally
 (`ht_event_create()` locally, `ht_esl_event_create()` for the remote event).
 
-| Header | takeover_done | takeover_failed | recovery_aborted | sessions_purge (request) | sessions_purge_done (ack) |
-|---|:---:|:---:|:---:|:---:|:---:|
-| `schema-version` (string) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `result` (string: `ok`/`fail`) | ✓ | — | ✓ | — | — |
-| `reason` (string) | — | — | ✓ | — | — |
-| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
-| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
-| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — |
-| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — |
-| `claimed` (number) | ✓ | — | — | — | — |
-| `recovered` (number) | ✓ | — | — | — | — |
-| `verified` (number) | ✓ | ✓ | — | — | — |
-| `failed` (number) | ✓ | ✓ | — | — | ✓ |
-| `cleaned` (number) | — | — | — | — | ✓ |
-| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — |
-| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — |
-| `duration-ms` (number) | ✓ | — | — | — | — |
-| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ |
-| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ |
+| Header | takeover_done | takeover_failed | recovery_aborted | sessions_purge (request) | sessions_purge_done (ack) | source_unreachable |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (string) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `result` (string) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` |
+| `reason` (string) | — | — | ✓ | — | — | ✓ |
+| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — | — |
+| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — | — |
+| `claimed` (number) | ✓ | — | — | — | — | — |
+| `recovered` (number) | ✓ | — | — | — | — | — |
+| `verified` (number) | ✓ | ✓ | — | — | — | — |
+| `failed` (number) | ✓ | ✓ | — | — | ✓ | — |
+| `cleaned` (number) | — | — | — | — | ✓ | — |
+| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — | — |
+| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — | — |
+| `duration-ms` (number) | ✓ | — | — | — | — | — |
+| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ | — |
+| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ | — |
+| `host` (string) | — | — | — | — | — | ✓ |
+| `requested` (number) | — | — | — | — | — | ✓ |
+| `event` (string) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) |
 
 ¹ only with `ack-lists="true"` (default, §6.3). With `false` the lists are
 omitted and only the numeric `cleaned`/`failed` counters remain.
 
 Types:
-- ² `uuid` — a single uuid (node/session); 
-- ³ `uuids` — a comma-separated uuid list; 
+- ² `uuid` — a single uuid (node/session);
+- ³ `uuids` — a comma-separated uuid list;
 - `number` — integer;
 - `string` — text.
 
@@ -809,7 +826,28 @@ Where they are produced: `takeover_done`/`takeover_failed` —
 [`ht_fire_event()`](ht_claim.c:87); `recovery_aborted` —
 [`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` —
 [`ht_esl_purge_once()`](ht_esl.c:317); `sessions_purge_done` —
-[`ht_fire_purge_done()`](ht_recover.c:939) and [`ht_purge_fire_done()`](ht_purge.c:505).
+[`ht_fire_purge_done()`](ht_recover.c:942) and [`ht_purge_fire_done()`](ht_purge.c:505);
+`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:977).
+
+#### 5.5.8. `handoff_takeover::source_unreachable`
+
+Fired by the target when `sessions_purge` was not confirmed: connect failed
+(`fail connect`) or the connection was up but no ack arrived within
+`ack-timeout-ms` (`no response`). It is published together with the synthetic
+`sessions_purge_done` (§5.5.6), so the failure is never silent.
+
+| Header | Meaning |
+|---|---|
+| `schema-version` | event schema version (`1`) |
+| `target` | `switchs_uuid` of the executor |
+| `source` | `source_switchs_uuid` of the source (may be empty when `no source_local_ip`) |
+| `host` | source `host:port` (`:0` when `no source_local_ip`) |
+| `reason` | error text (`Connection timed out`, `no source_local_ip`, `no sessions_purge_done ack within N ms`, etc.) |
+| `requested` | how many uuids were asked to purge |
+| `event` | `handoff_takeover::sessions_purge` — which request was not confirmed |
+| `result` | `fail connect` or `no response` |
+
+Subscription: `event plain CUSTOM handoff_takeover::source_unreachable`.
 
 ---
 
@@ -854,7 +892,10 @@ File: `conf/autoload_configs/handoff_takeover.conf.xml` (read directly via
   `{variables.NAME[REGEX]}`, `{recovery.FIELD}`; never overwrites an existing one;
 - `remove X` + `add X` in one block means "rewrite X from scratch" (delete and
   recreate), unlike `<variables>` which replaces the value in place;
-- `url-encode="true"` — the value is stored URL-encoded (spec §7.8.6).
+- `url-encode` defaults to **`true`**: the value is stored in metadata
+  URL-encoded (`encode()` on write, `decode()` when reading `old`);
+  `url-encode="false"` writes/reads it as is and is only safe for values
+  without `%` (spec §7.8.6).
 
 Profile attribute `allow-record-route="true|false"` (default `false`) allows
 migrating rows with a non-empty `sip_invite_record_route` (a proxy in the
@@ -907,7 +948,7 @@ node will be chosen as the source.
 ```xml
 <settings>
   <esl user="" password="ClueCon" port="8021" timeout-ms="3000"
-       retry="0" interval-retry="1000" ack-timeout-ms="1000"
+       retry="0" retry-interval-ms="1000" ack-timeout-ms="1000"
        ack-lists="true"/>
 </settings>
 ```
@@ -919,14 +960,14 @@ node will be chosen as the source.
 | `port` | `8021` | source ESL port |
 | `timeout-ms` | `3000` | **connect** deadline only (not the ack wait) |
 | `retry` | `0` | extra **connect** attempts, `0..5` |
-| `interval-retry` | `1000` | pause between connect attempts, ms, `100..5000` |
+| `retry-interval-ms` | `1000` | pause between connect attempts, ms, `100..5000` |
 | `ack-timeout-ms` | `1000` | `sessions_purge_done` ack deadline, ms, `100..3000` |
 | `ack-lists` | `true` | `true` — include `uuids_cleaned`/`uuids_failed` in the ack; `false` — numeric `cleaned`/`failed` only (small event) |
 
 The three timeouts are independent:
 
 - `timeout-ms` bounds only ESL connection establishment;
-- `retry`/`interval-retry` retry **connect only**; once connected, a missing ack
+- `retry`/`retry-interval-ms` retry **connect only**; once connected, a missing ack
   is not retried — the source did not answer within the deadline, so the purge
   is treated as not performed;
 - `ack-timeout-ms` is an ack deadline, **not** a sleep: the wait ends as soon as

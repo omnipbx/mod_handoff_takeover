@@ -941,13 +941,19 @@ static void ht_cleanup_source_rows(switch_cache_db_handle_t *db, const char *uui
  */
 static void ht_fire_purge_done(const char *source, const char *target,
 							   const char *cleaned, const char *failed,
-							   int n_cleaned, int n_failed, switch_bool_t include_lists)
+							   int n_cleaned, int n_failed, switch_bool_t include_lists,
+							   const char *result)
 {
 	switch_event_t *event = NULL;
 
 	if (ht_event_create(&event, HT_EVENT_SESSIONS_PURGE_DONE) == SWITCH_STATUS_SUCCESS) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+		/*
+		 * result: "ok" for a real ack from the source, "fail connect" /
+		 * "no response" for the synthetic ack the target publishes itself.
+		 */
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", switch_str_nil(result));
 
 		/* ack-lists=false keeps the event small: counters only. */
 		if (include_lists) {
@@ -957,6 +963,35 @@ static void ht_fire_purge_done(const char *source, const char *target,
 
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "cleaned", "%d", n_cleaned);
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "failed", "%d", n_failed);
+		switch_event_fire(&event);
+	}
+}
+
+/*
+ * Publish handoff_takeover::source_unreachable when the source did not confirm
+ * sessions_purge: either the ESL connect never succeeded ("fail connect") or
+ * the connection was up but no ack arrived within ack-timeout-ms
+ * ("no response"). The `event` header names the request that was not
+ * confirmed, so a consumer knows the context.
+ */
+static void ht_fire_source_unreachable(const char *source, const char *target,
+									   const char *host, int port,
+									   const char *reason, int requested,
+									   const char *result)
+{
+	switch_event_t *event = NULL;
+	char hostport[128];
+
+	switch_snprintf(hostport, sizeof(hostport), "%s:%d", switch_str_nil(host), port);
+
+	if (ht_event_create(&event, HT_EVENT_SOURCE_UNREACHABLE) == SWITCH_STATUS_SUCCESS) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "host", hostport);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "reason", switch_str_nil(reason));
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "requested", "%d", requested);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "event", HT_EVENT_SESSIONS_PURGE);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", switch_str_nil(result));
 		switch_event_fire(&event);
 	}
 }
@@ -1031,14 +1066,23 @@ static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
 						  host, (int) ecfg.port, res.purged, res.failed);
 		ht_fire_purge_done(source_uuid, ht_globals.switchs_uuid,
 						   res.uuids_cleaned, res.uuids_failed,
-						   res.purged, res.failed, ecfg.ack_lists);
+						   res.purged, res.failed, ecfg.ack_lists, "ok");
 	} else {
+		/*
+		 * Distinguish the two failure modes on the synthetic ack:
+		 *  - connect never succeeded        -> "fail connect";
+		 *  - connected, but no ack in time  -> "no response".
+		 */
+		const char *result = res.connected ? "no response" : "fail connect";
+
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-						  "handoff_takeover: sessions_purge to %s:%d not confirmed (%s); "
+						  "handoff_takeover: sessions_purge to %s:%d not confirmed (%s): %s; "
 						  "the source keeps its sessions, continuing\n",
-						  host, (int) ecfg.port, switch_str_nil(res.error));
+						  host, (int) ecfg.port, result, switch_str_nil(res.error));
+		ht_fire_source_unreachable(source_uuid, ht_globals.switchs_uuid,
+								   host, (int) ecfg.port, res.error, requested, result);
 		ht_fire_purge_done(source_uuid, ht_globals.switchs_uuid, "", csv,
-						   0, requested, ecfg.ack_lists);
+						   0, requested, ecfg.ack_lists, result);
 	}
 
 	ht_esl_result_free(&res);
@@ -1257,10 +1301,21 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 		}
 
 		if (zstr(src_host)) {
+			switch_bool_t ack_lists = (cfg && !cfg->esl_ack_lists) ? SWITCH_FALSE : SWITCH_TRUE;
+
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "handoff_takeover: profile %s: no source_local_ip, cannot "
 							  "ask the source to purge %d session(s)\n",
 							  profile_name, purge_csv.n);
+
+			/*
+			 * No host to connect to: report the same machine-readable signal
+			 * a failed connect produces, so the purge outcome is never silent.
+			 */
+			ht_fire_source_unreachable(src_uuid, ht_globals.switchs_uuid, "", 0,
+									   "no source_local_ip", purge_csv.n, "fail connect");
+			ht_fire_purge_done(src_uuid, ht_globals.switchs_uuid, "", purge_csv.buf,
+							   0, purge_csv.n, ack_lists, "fail connect");
 		} else {
 			ht_notify_source_purge(cfg, src_host, src_uuid, purge_csv.buf, purge_csv.n);
 		}

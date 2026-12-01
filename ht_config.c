@@ -70,32 +70,16 @@ static char *ht_conf_strdup(const char *s)
 	return d;
 }
 
-static char *ht_conf_decode_dup(const char *value)
-{
-	char *dup = ht_conf_strdup(value);
-
-	if (dup) {
-		switch_url_decode(dup);
-	}
-
-	return dup;
-}
-
 static switch_bool_t ht_conf_value_has_reserved(const char *s)
 {
-	static const char *const reserved = "%@:<>;, &=?/";
-
-	if (zstr(s)) {
-		return SWITCH_FALSE;
-	}
-
-	for (; *s; s++) {
-		if (strchr(reserved, *s)) {
-			return SWITCH_TRUE;
-		}
-	}
-
-	return SWITCH_FALSE;
+	/*
+	 * The core restores a session by switch_url_decode()ing every variable
+	 * taken from recovery.metadata (switch_core_session.c). That decoder
+	 * rewrites only "%XX" sequences; every other character passes through
+	 * unchanged. So only '%' can corrupt a value stored with
+	 * url-encode="false" -- '@', ':', ';', '=', '&', space etc. are safe.
+	 */
+	return (s && strchr(s, '%')) ? SWITCH_TRUE : SWITCH_FALSE;
 }
 
 static switch_bool_t ht_conf_regexp_ok(const char *regexp, char *err, switch_size_t errlen)
@@ -399,8 +383,14 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	const char *value = switch_xml_attr(node, "value");
 	const char *regexp = switch_xml_attr(node, "regexp");
 	const char *urlenc = switch_xml_attr(node, "url-encode");
-	switch_bool_t url_encode = (urlenc && switch_true(urlenc)) ? SWITCH_TRUE : SWITCH_FALSE;
-	char *value_plain = NULL;
+	/*
+	 * Spec v2 7.8.6: url-encode defaults to TRUE. recovery.metadata is a
+	 * URL-encoded serialization and the core switch_url_decode()s every
+	 * variable on restore, so by default a rule writes encode(value) and
+	 * compares against decode(stored). An explicit url-encode="false"
+	 * stores the plain value (only safe when it contains no '%').
+	 */
+	switch_bool_t url_encode = (urlenc && !switch_true(urlenc)) ? SWITCH_FALSE : SWITCH_TRUE;
 	char *expanded = NULL;
 	ht_rule_t *rule = NULL;
 	char tpl_err[256];
@@ -485,33 +475,24 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	}
 
 	if (!zstr(value)) {
-		const char *src = value;
-
-		if (url_encode) {
-			value_plain = ht_conf_decode_dup(value);
-
-			if (!value_plain) {
-				ht_conf_set_err(err, errlen, "memory allocation failure");
-				return SWITCH_STATUS_MEMERR;
-			}
-
-			src = value_plain;
-		}
-
-		if (!url_encode && ht_conf_value_has_reserved(src)) {
+		/*
+		 * Spec v2 7.8.6: the configured value is ALWAYS plain -- the
+		 * operator does not URL-encode it, and we must not decode it here.
+		 * url-encode only controls how the value is stored in / read from
+		 * recovery.metadata (encode on write, decode on read).
+		 */
+		if (!url_encode && ht_conf_value_has_reserved(value)) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "handoff_takeover: %s: profile '%s/%s': value of '%s' "
-							  "contains reserved characters; consider url-encode=\"true\"\n",
+							  "contains '%%' but url-encode=\"false\"; the core will "
+							  "URL-decode it on recovery and may corrupt the value\n",
 							  HT_CONF_NAME, pr->name, pr->direction, name);
 		}
 
-		if (ht_conf_expand_globals(src, &expanded) != SWITCH_STATUS_SUCCESS || !expanded) {
-			switch_safe_free(value_plain);
+		if (ht_conf_expand_globals(value, &expanded) != SWITCH_STATUS_SUCCESS || !expanded) {
 			ht_conf_set_err(err, errlen, "memory allocation failure");
 			return SWITCH_STATUS_MEMERR;
 		}
-
-		switch_safe_free(value_plain);
 	}
 
 	rule = calloc(1, sizeof(*rule));
@@ -1072,7 +1053,7 @@ static void ht_esl_settings_from_xml(ht_config_t *cfg, switch_xml_t root)
 	/*
 	 * retry="0..5": how many times the CONNECT is repeated when the ESL
 	 * connection cannot be established (transient network/host failure).
-	 * interval-retry="100..5000": pause between connect retries, ms.
+	 * retry-interval-ms="100..5000": pause between connect retries, ms.
 	 * Defaults: 0 and 1000.
 	 */
 	if ((v = switch_xml_attr(esl, "retry")) != NULL && !zstr(v)) {
@@ -1087,14 +1068,14 @@ static void ht_esl_settings_from_xml(ht_config_t *cfg, switch_xml_t root)
 		}
 	}
 
-	if ((v = switch_xml_attr(esl, "interval-retry")) != NULL && !zstr(v)) {
+	if ((v = switch_xml_attr(esl, "retry-interval-ms")) != NULL && !zstr(v)) {
 		int interval = atoi(v);
 
 		if (interval >= HT_ESL_RETRY_INTERVAL_MIN && interval <= HT_ESL_RETRY_INTERVAL_MAX) {
 			cfg->esl_retry_interval_ms = interval;
 		} else {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-							  "handoff_takeover: <esl interval-retry=\"%s\">: expected %d..%d, "
+							  "handoff_takeover: <esl retry-interval-ms=\"%s\">: expected %d..%d, "
 							  "keeping %d\n", v, HT_ESL_RETRY_INTERVAL_MIN,
 							  HT_ESL_RETRY_INTERVAL_MAX, cfg->esl_retry_interval_ms);
 		}

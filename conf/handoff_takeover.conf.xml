@@ -73,7 +73,7 @@
       timeout-ms      -> default 3000 ms; CONNECT deadline only
       retry           -> 0..5, default 0; extra CONNECT attempts after a
                          failed connect (an ack timeout is never retried)
-      interval-retry  -> 100..5000 ms, default 1000; pause between CONNECT
+      retry-interval-ms -> 100..5000 ms, default 1000; pause between CONNECT
                          attempts
       ack-timeout-ms  -> 100..3000 ms, default 1000; DEADLINE for the
                          sessions_purge_done ack on an established connection.
@@ -88,7 +88,7 @@
   -->
   <settings>
     <esl user="" password="ClueCon" port="8021" timeout-ms="3000"
-         retry="0" interval-retry="1000" ack-timeout-ms="1000"
+         retry="0" retry-interval-ms="1000" ack-timeout-ms="1000"
          ack-lists="false"/>
     <ports policy="check" probe="true"/>
   </settings>
@@ -110,10 +110,19 @@
         <remove name="sip_recover_via"/>
       </removes>
 
+      <adds>
+        <!-- url-encode defaults to true: the value is written to
+             recovery.metadata URL-encoded (encode on write, decode on read),
+             and the core switch_url_decode()s it on recovery. So ';' and '='
+             below are stored as %3B/%3D and come back plain in the channel. -->
+        <add name="sip_h_X-Handoff-Takeover" value="from={recovery.source_switchs_uuid};to={recovery.switchs_uuid}"/>
+      </adds>
+
       <!--
         Examples (disabled). Only ONE <variables>, ONE <removes> and ONE
         <adds> per profile: the parser reads the first element of each name,
-        extra copies are ignored.
+        extra copies are ignored. url-encode defaults to true; set it to
+        "false" only for values without '%' (spec v2 7.8.6).
 
         <variables>
           <variable name="sofia_profile_url"
@@ -140,7 +149,14 @@
     <!-- inbound (a-leg): Via is rebuilt from the local profile, so the
          default policy needs no rules. Keep the block so operators have a
          place for inbound-specific rewrites. -->
-    <profile name="internal" direction="inbound"/>
+    <profile name="internal" direction="inbound">
+
+      <adds>
+        <!-- url-encode defaults to true (see the outbound profile above). -->
+        <add name="sip_h_X-Handoff-Takeover" value="from={recovery.source_switchs_uuid};to={recovery.switchs_uuid}"/>
+      </adds>
+
+    </profile>
   </profiles>
 
   <!--

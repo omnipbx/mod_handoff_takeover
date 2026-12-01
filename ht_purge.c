@@ -513,6 +513,8 @@ static void ht_purge_fire_done(const char *source, const char *target,
 	if (ht_event_create(&event, HT_EVENT_SESSIONS_PURGE_DONE) == SWITCH_STATUS_SUCCESS) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+		/* This is the source's real ack, so result is always "ok". */
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", "ok");
 
 		/* ack-lists=false keeps the event small: counters only. */
 		if (include_lists) {

@@ -59,6 +59,7 @@
 #define HT_EVENT_RECOVERY_ABORTED "handoff_takeover::recovery_aborted"
 #define HT_EVENT_SESSIONS_PURGE      "handoff_takeover::sessions_purge"
 #define HT_EVENT_SESSIONS_PURGE_DONE "handoff_takeover::sessions_purge_done"
+#define HT_EVENT_SOURCE_UNREACHABLE  "handoff_takeover::source_unreachable"
 
 /* API syntax (spec v2 8) */
 #define HT_TAKEOVER_SYNTAX "<switchs_uuid> [quota] | retry [<uuid>]"

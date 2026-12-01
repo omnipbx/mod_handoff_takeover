@@ -418,7 +418,7 @@ LEFT JOIN recovery AS b
 WHERE GET_ALEG_BOND(a.metadata) IS NOT NULL;
 ```
 
-Пароли в листингах — стендовые 
+Пароли в листингах — стендовые
 (`P@ssw0rd`, `replsecret`); в production заменить.
 
 ---
@@ -720,6 +720,7 @@ ESL-соединению, на котором пришёл запрос (target 
 | `schema-version` | версия схемы события (`1`) |
 | `target` | эхо `target` запроса (узел-исполнитель) |
 | `source` | эхо `source` запроса (узел-источник) |
+| `result` | `ok` — реальный ack от source; `fail connect` — connect не удался; `no response` — соединение было, ack не пришёл за `ack-timeout-ms` |
 | `cleaned` | число реально погашенных на источнике (всегда) |
 | `failed` | число не погашенных: не найдены, ошибка rename или таймаут (всегда) |
 | `uuids_cleaned` | csv uuid погашенных; только при `ack-lists="true"` (по умолчанию) |
@@ -733,10 +734,23 @@ ESL-соединению, на котором пришёл запрос (target 
 
 Target ждёт ack до `ack-timeout-ms` (дедлайн, а не пауза: при приходе ack
 ожидание завершается сразу, happy path — один RTT ≈20 мс). `timeout-ms`
-относится только к connect, а `retry`/`interval-retry` повторяют **только
+относится только к connect, а `retry`/`retry-interval-ms` повторяют **только
 connect**; при установленном соединении отсутствие ack не повторяется — purge
-считается невыполненным (§6.3). Если источник недоступен, target публикует ack
-с `uuids_failed` = весь запрошенный список.
+считается невыполненным (§6.3).
+
+**Реальный и синтетический ack.** Штатный `sessions_purge_done` формирует
+source (`result=ok`). Если source недоступен, ack физически прийти не может —
+target публикует **синтетический** ack с `cleaned=0`, `failed=requested`,
+`uuids_failed` = весь запрос и `result`:
+
+| `result` | Когда |
+|---|---|
+| `ok` | source ответил своим `sessions_purge_done` |
+| `fail connect` | connect не удался после `retry` попыток (или пуст `source_local_ip`) |
+| `no response` | соединение установлено, но ack не пришёл за `ack-timeout-ms` |
+
+Дополнительно в обоих неуспешных случаях фаерится
+`handoff_takeover::source_unreachable` (§5.5.8).
 
 ---
 
@@ -747,31 +761,34 @@ connect**; при установленном соединении отсутст
 `schema-version` есть у всех событий: он добавляется централизованно
 (`ht_event_create()` локально, `ht_esl_event_create()` для удалённого события).
 
-| Заголовок | takeover_done | takeover_failed | recovery_aborted | sessions_purge (запрос) | sessions_purge_done (ack) |
-|---|:---:|:---:|:---:|:---:|:---:|
-| `schema-version` (строка) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `result` (строка: `ok`/`fail`) | ✓ | — | ✓ | — | — |
-| `reason` (строка) | — | — | ✓ | — | — |
-| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
-| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ |
-| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — |
-| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — |
-| `claimed` (число) | ✓ | — | — | — | — |
-| `recovered` (число) | ✓ | — | — | — | — |
-| `verified` (число) | ✓ | ✓ | — | — | — |
-| `failed` (число) | ✓ | ✓ | — | — | ✓ |
-| `cleaned` (число) | — | — | — | — | ✓ |
-| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — |
-| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — |
-| `duration-ms` (число) | ✓ | — | — | — | — |
-| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ |
-| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ |
+| Заголовок | takeover_done | takeover_failed | recovery_aborted | sessions_purge (запрос) | sessions_purge_done (ack) | source_unreachable |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (строка) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `result` (строка) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` |
+| `reason` (строка) | — | — | ✓ | — | — | ✓ |
+| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — | — |
+| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — | — |
+| `claimed` (число) | ✓ | — | — | — | — | — |
+| `recovered` (число) | ✓ | — | — | — | — | — |
+| `verified` (число) | ✓ | ✓ | — | — | — | — |
+| `failed` (число) | ✓ | ✓ | — | — | ✓ | — |
+| `cleaned` (число) | — | — | — | — | ✓ | — |
+| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — | — |
+| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — | — |
+| `duration-ms` (число) | ✓ | — | — | — | — | — |
+| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ | — |
+| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ | — |
+| `host` (строка) | — | — | — | — | — | ✓ |
+| `requested` (число) | — | — | — | — | — | ✓ |
+| `event` (строка) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) |
 
 ¹ только при `ack-lists="true"` (по умолчанию, §6.3). При `false` списки не
 передаются, остаются числовые `cleaned`/`failed`.
 
-Типы: 
-- ² `uuid` — один uuid (узла/сессии); 
+Типы:
+- ² `uuid` — один uuid (узла/сессии);
 - ³ `uuids` — список uuid через запятую;
 - `число` — целое;
 -  `строка` — текст.
@@ -799,7 +816,28 @@ connect**; при установленном соединении отсутст
 [`ht_fire_event()`](ht_claim.c:87); `recovery_aborted` —
 [`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` —
 [`ht_esl_purge_once()`](ht_esl.c:317); `sessions_purge_done` —
-[`ht_fire_purge_done()`](ht_recover.c:939) и [`ht_purge_fire_done()`](ht_purge.c:505).
+[`ht_fire_purge_done()`](ht_recover.c:942) и [`ht_purge_fire_done()`](ht_purge.c:505);
+`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:977).
+
+#### 5.5.8. `handoff_takeover::source_unreachable`
+
+Фаерится target'ом, когда `sessions_purge` не подтверждён: connect не удался
+(`fail connect`) или соединение было, но ack не пришёл за `ack-timeout-ms`
+(`no response`). Публикуется вместе с синтетическим `sessions_purge_done`
+(§5.5.6), чтобы сигнал о неудаче не терялся.
+
+| Заголовок | Смысл |
+|---|---|
+| `schema-version` | версия схемы события (`1`) |
+| `target` | `switchs_uuid` исполнителя |
+| `source` | `source_switchs_uuid` источника (может быть пустым при `no source_local_ip`) |
+| `host` | `host:port` источника (`:0` при `no source_local_ip`) |
+| `reason` | текст ошибки (`Connection timed out`, `no source_local_ip`, `no sessions_purge_done ack within N ms` и т.п.) |
+| `requested` | сколько uuid просили погасить |
+| `event` | `handoff_takeover::sessions_purge` — какой запрос не подтверждён |
+| `result` | `fail connect` или `no response` |
+
+Подписка: `event plain CUSTOM handoff_takeover::source_unreachable`.
 
 ---
 
@@ -844,7 +882,10 @@ connect**; при установленном соединении отсутст
   `{variables.NAME[REGEX]}`, `{recovery.FIELD}`; существующее не перезаписывает;
 - `remove X` + `add X` в одном блоке — «переписать X целиком» (удалить и
   создать заново), в отличие от `<variables>`, который меняет значение на месте;
-- `url-encode="true"` — значение хранится URL-кодированным (§7.8.6 спеки).
+- `url-encode` по умолчанию **`true`**: значение хранится в metadata
+  URL-кодированным (`encode()` при записи, `decode()` при чтении `old`);
+  `url-encode="false"` — писать/читать как есть, допустимо только для
+  значений без `%` (спека §7.8.6).
 
 Атрибут профиля `allow-record-route="true|false"` (по умолчанию `false`)
 разрешает перенос строк с непустым `sip_invite_record_route` (прокси в
@@ -896,7 +937,7 @@ metadata и до recovery-pass: **иначе источник продолжае
 ```xml
 <settings>
   <esl user="" password="ClueCon" port="8021" timeout-ms="3000"
-       retry="0" interval-retry="1000" ack-timeout-ms="1000"
+       retry="0" retry-interval-ms="1000" ack-timeout-ms="1000"
        ack-lists="true"/>
 </settings>
 ```
@@ -908,14 +949,14 @@ metadata и до recovery-pass: **иначе источник продолжае
 | `port` | `8021` | ESL-порт источника |
 | `timeout-ms` | `3000` | дедлайн **connect** (не ожидание ack) |
 | `retry` | `0` | число дополнительных попыток **connect**, `0..5` |
-| `interval-retry` | `1000` | пауза между попытками connect, мс, `100..5000` |
+| `retry-interval-ms` | `1000` | пауза между попытками connect, мс, `100..5000` |
 | `ack-timeout-ms` | `1000` | дедлайн ожидания ack `sessions_purge_done`, мс, `100..3000` |
 | `ack-lists` | `true` | `true` — включать `uuids_cleaned`/`uuids_failed` в ack; `false` — только числовые `cleaned`/`failed` (маленькое событие) |
 
 Три таймаута независимы:
 
 - `timeout-ms` ограничивает только установление ESL-соединения;
-- `retry`/`interval-retry` повторяют **только connect**; если соединение
+- `retry`/`retry-interval-ms` повторяют **только connect**; если соединение
   установлено, но ack не пришёл, повтора нет — источник не ответил в отведённый
   дедлайн, purge считается невыполненным;
 - `ack-timeout-ms` — дедлайн ожидания ack, а **не** пауза: при приходе ack

@@ -48,12 +48,12 @@
 #include "ht_template.h"
 
 /*
- * <esl retry="0..5" interval-retry="100..5000"
+ * <esl retry="0..5" retry-interval-ms="100..5000"
  *      ack-timeout-ms="100..3000"/> (spec v2 13.2)
  *
  * timeout-ms    -- connect only;
- * retry         -- connect retries (transient network/host failure);
- * interval-retry-- pause between connect retries;
+ * retry              -- connect retries (transient network/host failure);
+ * retry-interval-ms  -- pause between connect retries;
  * ack-timeout-ms-- DEADLINE for sessions_purge_done per attempt: the wait
  *                  ends as soon as the ack arrives, this is only the cap
  *                  when the source module does not answer.
@@ -78,7 +78,7 @@ typedef struct ht_rule {
 	char *regexp;				/* optional rule regexp (NULL when absent) */
 	ht_template_t tpl;			/* value template (SET/ADD, CMP target for REMOVE) */
 	char *value_text;			/* expanded template source, for logs/status */
-	switch_bool_t url_encode;	/* the configured value was URL-encoded */
+	switch_bool_t url_encode;	/* metadata value is URL-encoded (default true) */
 	switch_bool_t remove_always;/* REMOVE without value and regexp */
 	struct ht_rule *next;
 } ht_rule_t;
@@ -124,7 +124,7 @@ typedef struct ht_config {
 	/*
 	 * <settings><esl user="" password="ClueCon" port="8021"
 	 *                timeout-ms="3000" retry="0..5"
-	 *                interval-retry="100..5000"
+	 *                retry-interval-ms="100..5000"
 	 *                ack-timeout-ms="100..3000"
 	 *                ack-lists="true|false"/></settings> (spec v2 13.2).
 	 * The ESL host is NOT configured here: it comes from

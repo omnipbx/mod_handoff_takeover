@@ -522,8 +522,14 @@ switch_status_t ht_template_expand(const ht_template_t *tpl,
 	out[0] = '\0';
 
 	if (!rec_lookup) {
+		/*
+		 * Use the default recovery-field lookup with the caller's rec_ctx
+		 * (a ht_recovery_ctx_t). Do NOT reset rec_ctx to NULL here: callers
+		 * pass rec_lookup = NULL precisely to get this default while still
+		 * supplying the context, and discarding it makes every
+		 * {recovery.*} placeholder resolve to "absent" (SWITCH_STATUS_NOTFOUND).
+		 */
 		rec_lookup = ht_tpl_rec_lookup;
-		rec_ctx = NULL;
 	}
 
 	for (part = tpl->parts; part; part = part->next) {
