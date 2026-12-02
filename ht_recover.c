@@ -22,9 +22,10 @@
  * Metadata rewrite order (spec v2 7.8.9):
  *   1. sip_invite_record_route check (7.6) -- before any write;
  *   2. builtin media fields (7.2): local_media_ip, advertised_media_ip;
- *   3. <variables> in document order;
- *   4. <adds> in document order;
- *   5. <removes> in document order.
+ *   3. <renames> in document order;
+ *   4. <variables> in document order;
+ *   5. <removes> in document order;
+ *   6. <adds> in document order.
  *
  * The rule block is selected by (recovery.profile_name COLUMN, <direction>
  * from metadata) -- spec v2 7.8.2. Values are handled in PLAIN text: a stored
@@ -44,6 +45,8 @@
 #include "ht_recovery_recover.h"
 #include "ht_ports.h"
 #include "ht_esl.h"
+
+#include <errno.h>
 
 /* URL encoding may grow a value up to three times (spec v2 7.8.6). */
 #define HT_ENCODED_MAX_LEN (HT_VALUE_MAX_LEN * 3 + 8)
@@ -408,6 +411,44 @@ static void ht_log_rule(const char *uuid, const char *profile, const char *direc
 }
 
 /* ------------------------------------------------------------------ */
+/* increment="+N"/"-N" (spec v2 7.8.4)                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Best-effort integer increment. Parses buf as a base-10 integer, adds delta
+ * and rewrites buf in place. On a non-numeric value or an out-of-range result
+ * the buffer is left untouched and SWITCH_FALSE is returned; the caller logs
+ * HT_DEBUG and keeps the value as is (increment is optional).
+ */
+static switch_bool_t ht_increment_value(char *buf, switch_size_t len, long long delta)
+{
+	char *end = NULL;
+	long long v;
+
+	if (zstr(buf)) {
+		return SWITCH_FALSE;
+	}
+
+	errno = 0;
+	v = strtoll(buf, &end, 10);
+
+	if (errno != 0 || end == buf || *end != '\0') {
+		return SWITCH_FALSE;
+	}
+
+	v += delta;
+
+	/* CSeq and friends are 32-bit unsigned (RFC 3261); keep the result sane. */
+	if (v < 0 || v > 4294967295LL) {
+		return SWITCH_FALSE;
+	}
+
+	switch_snprintf(buf, len, "%lld", v);
+
+	return SWITCH_TRUE;
+}
+
+/* ------------------------------------------------------------------ */
 /* <variables>                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -487,6 +528,13 @@ static void ht_apply_set_rule(switch_xml_t variables, const ht_rule_t *rule,
 		switch_copy_string(new_plain, expanded, sizeof(new_plain));
 	}
 
+	if (rule->has_increment && !ht_increment_value(new_plain, sizeof(new_plain), rule->increment)) {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s "
+						  "action=increment reason=not-a-number value=\"%s\" delta=%+lld\n",
+						  uuid, profile, direction, rule->name, new_plain, rule->increment);
+	}
+
 	if (!strcmp(new_plain, old_plain)) {
 		ht_debug_keep(uuid, profile, direction, rule->name, "no-change", old_plain);
 		free(old_plain);
@@ -552,6 +600,13 @@ static void ht_apply_add_rule(switch_xml_t variables, const ht_rule_t *rule,
 						  "handoff_takeover: uuid=%s add %s: template error: %s\n",
 						  uuid, rule->name, tpl_err);
 		return;
+	}
+
+	if (rule->has_increment && !ht_increment_value(expanded, sizeof(expanded), rule->increment)) {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s "
+						  "action=increment reason=not-a-number value=\"%s\" delta=%+lld\n",
+						  uuid, profile, direction, rule->name, expanded, rule->increment);
 	}
 
 	if (rule->url_encode) {
@@ -776,6 +831,13 @@ static void ht_apply_rename_rule(switch_xml_t variables, const ht_rule_t *rule,
 		switch_copy_string(new_plain, expanded, sizeof(new_plain));
 	} else {
 		switch_copy_string(new_plain, old_plain, sizeof(new_plain));
+	}
+
+	if (rule->has_increment && !ht_increment_value(new_plain, sizeof(new_plain), rule->increment)) {
+		HT_DEBUG(
+						  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s "
+						  "action=increment reason=not-a-number value=\"%s\" delta=%+lld\n",
+						  uuid, profile, direction, rule->name, new_plain, rule->increment);
 	}
 
 	if (rule->url_encode) {

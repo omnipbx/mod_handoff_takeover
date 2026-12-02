@@ -82,6 +82,26 @@ static switch_bool_t ht_conf_value_has_reserved(const char *s)
 	return (s && strchr(s, '%')) ? SWITCH_TRUE : SWITCH_FALSE;
 }
 
+/* increment="+N" / "-N": a sign followed by at least one digit (spec v2 7.8.4). */
+static switch_bool_t ht_conf_increment_ok(const char *s)
+{
+	if (!s || (*s != '+' && *s != '-')) {
+		return SWITCH_FALSE;
+	}
+
+	if (!s[1]) {
+		return SWITCH_FALSE;
+	}
+
+	for (s++; *s; s++) {
+		if (*s < '0' || *s > '9') {
+			return SWITCH_FALSE;
+		}
+	}
+
+	return SWITCH_TRUE;
+}
+
 static switch_bool_t ht_conf_regexp_ok(const char *regexp, char *err, switch_size_t errlen)
 {
 	int code = 0;
@@ -396,6 +416,7 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	const char *new_name = switch_xml_attr(node, "new-name");
 	const char *value = switch_xml_attr(node, "value");
 	const char *regexp = switch_xml_attr(node, "regexp");
+	const char *increment = switch_xml_attr(node, "increment");
 	const char *urlenc = switch_xml_attr(node, "url-encode");
 	/*
 	 * Spec v2 7.8.6: url-encode defaults to TRUE. recovery.metadata is a
@@ -476,6 +497,21 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 		return SWITCH_STATUS_FALSE;
 	}
 
+	if (!zstr(increment)) {
+		if (kind == HT_RULE_REMOVE) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: %s: profile '%s/%s': increment is ignored on <remove name=\"%s\">\n",
+							  HT_CONF_NAME, pr->name, pr->direction, name);
+		} else if (!ht_conf_increment_ok(increment)) {
+			ht_conf_set_err(err, errlen,
+							"profile '%s/%s': <%s name=\"%s\">: increment must be +N or -N",
+							pr->name, pr->direction,
+							kind == HT_RULE_ADD ? "add" : (kind == HT_RULE_RENAME ? "rename" : "variable"),
+							name);
+			return SWITCH_STATUS_FALSE;
+		}
+	}
+
 	if (regexp && !ht_conf_regexp_ok(regexp, err, errlen)) {
 		char tmp[256];
 
@@ -519,6 +555,10 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 
 	rule->kind = kind;
 	rule->url_encode = url_encode;
+	if (kind != HT_RULE_REMOVE && !zstr(increment)) {
+		rule->has_increment = SWITCH_TRUE;
+		rule->increment = strtoll(increment, NULL, 10);
+	}
 	rule->name = ht_conf_strdup(name);
 	rule->new_name = (kind == HT_RULE_RENAME) ? ht_conf_strdup(new_name) : NULL;
 	rule->regexp = zstr(regexp) ? NULL : ht_conf_strdup(regexp);

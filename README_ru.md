@@ -851,6 +851,10 @@ target публикует **синтетический** ack с `cleaned=0`, `fa
 ```xml
 <profiles>
   <profile name="internal" direction="outbound">
+    <renames>
+      <!-- bump CSeq so the recovery INVITE does not reuse the value the peer saw -->
+      <rename name="sip_cseq" new-name="sip_invite_cseq" increment="+1" url-encode="true"/>
+    </renames>
     <variables>
       <variable name="sofia_profile_url"
                 regexp="^sip:mod_sofia@[^:]+:(\d+)$"
@@ -882,6 +886,11 @@ target публикует **синтетический** ack с `cleaned=0`, `fa
   (спека §7.6/§7.8.5a);
 - `<variables>`: замена существующего значения,
   `target = regexp ? substitute(old, regexp, value) : value`;
+- `increment="+N"/"-N"` (необязательный, в `<variables>`/`<adds>`/`<renames>`):
+  прибавляется к вычисленному plain-значению до `url-encode`; best-effort —
+  нечисловое значение или результат вне `[0, 4294967295]` оставляют значение
+  без изменений (в DEBUG `action=increment reason=not-a-number`); на
+  `<remove>` игнорируется с WARNING (спека §7.8.4);
 - `<removes>`: ALWAYS, CMP (`value`) и REGEXP (`regexp` + `value`);
 - `<adds>`: создание поля по шаблону `{variables.NAME}`,
   `{variables.NAME[REGEX]}`, `{recovery.FIELD}`; существующее не перезаписывает;

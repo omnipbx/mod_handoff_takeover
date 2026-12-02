@@ -81,6 +81,8 @@ typedef struct ht_rule {
 	ht_template_t tpl;			/* value template (SET/ADD/RENAME, CMP target for REMOVE) */
 	char *value_text;			/* expanded template source, for logs/status */
 	switch_bool_t url_encode;	/* metadata value is URL-encoded (default true) */
+	switch_bool_t has_increment;/* increment="+N"/"-N" was given (SET/ADD/RENAME) */
+	long long increment;		/* signed delta applied to the plain value */
 	switch_bool_t remove_always;/* REMOVE without value and regexp */
 	struct ht_rule *next;
 } ht_rule_t;

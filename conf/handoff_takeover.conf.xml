@@ -27,13 +27,25 @@
       <remove name="X" value="V"/>                only when plain value == V
       <remove name="X" regexp="R" value="V"/>     only when substitute(old,R,V) == old
 
-    Application order (spec v2 7.8.9): <variables> -> <removes> -> <adds>.
-    So `remove X` + `add X` in one block means "rewrite X from scratch":
-    <removes> deletes the field and <adds> creates it again. A name may
-    appear only once per section; <variables> wins over <adds>/<removes>.
-    Duplicates and conflicts never disable the config: a WARNING
-    `duplicate rule for 'X' (section=..., kept=...)` is logged at load and
-    reload, and the rule is skipped (the `skipped` counter grows).
+    <renames> moves a field and optionally transforms its value:
+      <rename name="X" new-name="Y"/>                        Y = decode(X)
+      <rename name="X" new-name="Y" value="V"/>              Y = expand(V)
+      <rename name="X" new-name="Y" regexp="R" value="V"/>   Y = subst(expand(V), R)
+    `value` is the NEW value; the source is deleted only on a successful
+    write. Renaming sip_invite_record_route requires allow-record-route="true".
+
+    increment="+N"/"-N" (optional, <variables>/<adds>/<renames>) is applied
+    to the computed plain value BEFORE url-encoding. It is best-effort: a
+    non-numeric value or a result outside [0, 4294967295] leaves the value
+    unchanged and only logs `action=increment reason=not-a-number`.
+
+    Application order (spec v2 7.8.9): <renames> -> <variables> ->
+    <removes> -> <adds>. So `remove X` + `add X` in one block means
+    "rewrite X from scratch": <removes> deletes the field and <adds>
+    creates it again. Rules run in document order; several rules for the
+    same name are allowed (dispatch by regexp / fallback) and are NOT
+    skipped - an INFO `additional rule for 'X' (section=...)` is logged.
+    The `skipped` counter grows only for protected names.
 
     url-encode="true" means: stored metadata value is URL-decoded before
     matching and the new value is URL-encoded before writing. `value` in
@@ -130,6 +142,11 @@
                   regexp="^<sip:([^;>]+);lr;r2=on>,<sip:([^;>]+);lr;r2=on>$"
                   value="<sip:$1;lr;r2=on;ftag={variables.sip_to_tag}>,<sip:$2;lr;r2=on;ftag={variables.sip_to_tag}>"
                   url-encode="true"/>
+          bump the incoming CSeq so the recovery INVITE does not reuse the
+          value the peer already saw; a non-numeric sip_cseq leaves the value
+          unchanged (best-effort, action=increment in DEBUG):
+          <rename name="sip_cseq" new-name="sip_invite_cseq"
+                  increment="+1" url-encode="true"/>
         </renames>
 
         <variables>

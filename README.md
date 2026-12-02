@@ -861,6 +861,10 @@ File: `conf/autoload_configs/handoff_takeover.conf.xml` (read directly via
 ```xml
 <profiles>
   <profile name="internal" direction="outbound">
+    <renames>
+      <!-- bump CSeq so the recovery INVITE does not reuse the value the peer saw -->
+      <rename name="sip_cseq" new-name="sip_invite_cseq" increment="+1" url-encode="true"/>
+    </renames>
     <variables>
       <variable name="sofia_profile_url"
                 regexp="^sip:mod_sofia@[^:]+:(\d+)$"
@@ -892,6 +896,11 @@ File: `conf/autoload_configs/handoff_takeover.conf.xml` (read directly via
   (spec §7.6/§7.8.5a);
 - `<variables>`: replaces an existing value,
   `target = regexp ? substitute(old, regexp, value) : value`;
+- `increment="+N"/"-N"` (optional, in `<variables>`/`<adds>`/`<renames>`):
+  added to the computed plain value before `url-encode`; best-effort - a
+  non-numeric value or a result outside `[0, 4294967295]` leaves the value
+  unchanged (DEBUG `action=increment reason=not-a-number`); on `<remove>` it is
+  ignored with a WARNING (spec §7.8.4);
 - `<removes>`: ALWAYS, CMP (`value`) and REGEXP (`regexp` + `value`);
 - `<adds>`: creates a field from a template `{variables.NAME}`,
   `{variables.NAME[REGEX]}`, `{recovery.FIELD}`; never overwrites an existing one;
