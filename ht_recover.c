@@ -674,8 +674,148 @@ static void ht_apply_remove_rule(switch_xml_t variables, const ht_rule_t *rule,
 	free(old_plain);
 }
 
+/* ------------------------------------------------------------------ */
+/* <renames>                                                          */
+/* ------------------------------------------------------------------ */
+
 /*
- * Rewrites recovery.metadata before the recovery pass.
+	* Moves the value of rule->name to rule->new_name, optionally transforming
+	* it (regexp + value, or a plain value template). The source is removed only
+	* on a successful write. This is the "transform + move + drop source"
+	* primitive (spec v2 7.8.x).
+	*
+	* Spec v2 7.6: sip_invite_record_route is gated by allow-record-route. This
+	* guard is per-rule: without the profile flag the rename of that single field
+	* is skipped (the field stays and the normal gate rejects the row); other
+	* <rename> rules are unaffected.
+	*/
+static void ht_apply_rename_rule(switch_xml_t variables, const ht_rule_t *rule,
+								 const ht_recovery_ctx_t *rctx,
+								 const char *uuid, const char *profile, const char *direction,
+								 switch_bool_t allow_record_route)
+{
+	switch_xml_t x = switch_xml_child(variables, rule->name);
+	const char *stored;
+	char *old_plain = NULL;
+	char *write_dup = NULL;
+	const char *write_value;
+	char expanded[HT_VALUE_MAX_LEN + 1];
+	char new_plain[HT_VALUE_MAX_LEN + 1];
+	char tpl_err[256];
+	struct ht_var_ctx vc;
+	switch_status_t st;
+
+	if (!strcmp(rule->name, "sip_invite_record_route") && !allow_record_route) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "allow-record-route=false", "");
+		return;
+	}
+
+	if (!x) {
+		ht_debug_keep(uuid, profile, direction, rule->name, "absent", "");
+		return;
+	}
+
+	stored = switch_xml_txt(x);
+
+	if (!stored) {
+		stored = "";
+	}
+
+	if (!(old_plain = ht_plain_dup(stored, rule->url_encode))) {
+		return;
+	}
+
+	/* value template (optional: without it the value is moved as-is) */
+	if (rule->value_text) {
+		memset(&vc, 0, sizeof(vc));
+		vc.variables = variables;
+
+		st = ht_template_expand(&rule->tpl, ht_var_lookup, &vc, NULL, (void *) rctx,
+								expanded, sizeof(expanded), tpl_err, sizeof(tpl_err));
+
+		ht_var_ctx_free(&vc);
+
+		if (st == SWITCH_STATUS_NOTFOUND) {
+			/* do not consume the source when the value cannot be computed */
+			ht_debug_keep(uuid, profile, direction, rule->name, "no-match", old_plain);
+			free(old_plain);
+			return;
+		}
+
+		if (st != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: uuid=%s rename %s: template error: %s\n",
+							  uuid, rule->name, tpl_err);
+			free(old_plain);
+			return;
+		}
+	}
+
+	if (rule->regexp) {
+		switch_regex_t *re = NULL;
+		switch_regex_match_t *md = NULL;
+		int mc = switch_regex_perform(old_plain, rule->regexp, &re, &md);
+
+		if (mc <= 0) {
+			switch_regex_match_safe_free(md);
+			switch_regex_safe_free(re);
+			ht_debug_keep(uuid, profile, direction, rule->name, "no-match", old_plain);
+			free(old_plain);
+			return;
+		}
+
+		if (rule->value_text) {
+			switch_perform_substitution(md, expanded, new_plain, sizeof(new_plain));
+		} else {
+			switch_copy_string(new_plain, old_plain, sizeof(new_plain));
+		}
+
+		switch_regex_match_safe_free(md);
+		switch_regex_safe_free(re);
+	} else if (rule->value_text) {
+		switch_copy_string(new_plain, expanded, sizeof(new_plain));
+	} else {
+		switch_copy_string(new_plain, old_plain, sizeof(new_plain));
+	}
+
+	if (rule->url_encode) {
+		write_dup = ht_encoded_dup(new_plain);
+		write_value = write_dup ? write_dup : new_plain;
+	} else {
+		write_value = new_plain;
+	}
+
+	HT_DEBUG(
+					  "handoff_takeover: uuid=%s profile=%s dir=%s var=%s action=rename "
+					  "new-name=%s mode=%s old=\"%s\" new=\"%s\" "
+					  "rule={regexp=\"%s\", value=\"%s\"}\n",
+					  uuid, profile, direction, rule->name, rule->new_name,
+					  rule->regexp ? "regexp" : "plain", old_plain, new_plain,
+					  rule->regexp ? rule->regexp : "",
+					  rule->value_text ? rule->value_text : "");
+
+	if (!strcmp(rule->name, rule->new_name)) {
+		/* rename to itself: behave like <variables> (in-place set) */
+		if (ht_meta_set(variables, rule->name, write_value) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: uuid=%s rename %s: cannot set metadata value\n",
+							  uuid, rule->name);
+		}
+	} else if (ht_meta_set(variables, rule->new_name, write_value) != SWITCH_STATUS_SUCCESS) {
+		/* keep the source: the target could not be written */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: uuid=%s rename %s->%s: cannot set metadata value\n",
+						  uuid, rule->name, rule->new_name);
+	} else {
+		switch_xml_remove(x);
+	}
+
+	switch_safe_free(write_dup);
+	free(old_plain);
+}
+
+/*
+	* Rewrites recovery.metadata before the recovery pass.
  *
  * `profile_column` is recovery.profile_name (the SQL column); `direction`
  * is read from <variables><direction>. Rules are looked up by the pair
@@ -877,15 +1017,20 @@ static switch_status_t ht_rewrite_metadata(char *meta,
 		}
 	} else {
 		/*
-		 * Spec v2 7.8.9: <variables> -> <removes> -> <adds>.
+		 * Spec v2 7.8.9: <renames> -> <variables> -> <removes> -> <adds>.
 		 *
-		 * <removes> runs before <adds> so that `remove X` + `add X` in the
-		 * same block means "rewrite the field from scratch" (the add
-		 * template is evaluated on the cleared tree). <variables> stays
-		 * first: it rewrites an existing value in place and wins over
-		 * <adds>/<removes> on a name collision -- the config loader skips
-		 * the conflicting rule with a WARNING (spec v2 7.8.7).
+		 * Every rule is applied in document order; a name may carry several
+		 * rules (dispatch by regexp / fallback). <renames> runs first so a
+		 * value can be transformed and moved into a new field before the
+		 * source is dropped; the source is consumed only on success, so a
+		 * non-matching rule leaves it for the next one. <removes> runs before
+		 * <adds> so `remove X` + `add X` still means "rewrite from scratch".
 		 */
+		for (r = rules->renames; r; r = r->next) {
+			ht_apply_rename_rule(variables, r, rctx, rctx->uuid, profile_column, direction,
+								 rules->allow_record_route);
+		}
+
 		for (r = rules->vars; r; r = r->next) {
 			ht_apply_set_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
 		}

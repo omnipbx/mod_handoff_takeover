@@ -884,7 +884,12 @@ File: `conf/autoload_configs/handoff_takeover.conf.xml` (read directly via
 ```
 
 - the block is selected by `(profile_name, direction)`; `direction` is `inbound`/`outbound`;
-- application order: `<variables>` → `<removes>` → `<adds>` (spec §7.8.9);
+- application order: `<renames>` → `<variables>` → `<removes>` → `<adds>` (spec §7.8.9);
+- `<renames>`: `name` → `new-name`, optionally transforming the value
+  (`regexp` + `value`, or a plain `value`); `value` is the NEW value (not a
+  comparison), and the source is removed only on a successful write. A
+  `sip_invite_record_route` rename requires `allow-record-route="true"`
+  (spec §7.6/§7.8.5a);
 - `<variables>`: replaces an existing value,
   `target = regexp ? substitute(old, regexp, value) : value`;
 - `<removes>`: ALWAYS, CMP (`value`) and REGEXP (`regexp` + `value`);
@@ -904,15 +909,14 @@ only if the proxy is reachable from the new owner (spec §7.6).
 
 Name rules (spec §7.8.7):
 
-- a name may appear once per section — the first rule wins, the rest are skipped;
-- `<variables>` wins over `<adds>`/`<removes>`: on a name collision the
-  `<adds>`/`<removes>` rule is skipped;
-- `<adds>` + `<removes>` with the same name are allowed (that is "rewrite from
-  scratch");
-- duplicates and conflicts **do not disable the config**: on `load` and
-  `reload` a WARNING `duplicate rule for 'X' (section=…, kept=…)` is logged and
-  the `skipped` counter grows. Syntax errors (bad `regexp`, `<add>` without
-  `value`, etc.) still disable all rules.
+- rules are executed in document order; a name may carry several rules
+  (dispatch by regexp / fallback) — they are NOT skipped;
+- on `load`/`reload` an INFO `additional rule for 'X' (section=…)` is logged;
+  `skipped` grows only for protected names;
+- `remove X` + `add X` still means "rewrite from scratch" (`<removes>` runs
+  before `<adds>`);
+- syntax errors (bad `regexp`, `<add>` without `value`, `<rename>` without
+  `new-name`, etc.) still disable all rules.
 
 `recovery.metadata` is the CDR carrier: `<adds>` is the only way to carry a CDR
 field that is not in metadata; `<removes>` is a destructive operation.

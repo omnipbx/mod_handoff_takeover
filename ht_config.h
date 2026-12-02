@@ -69,14 +69,16 @@
 typedef enum {
 	HT_RULE_SET = 0,
 	HT_RULE_ADD,
-	HT_RULE_REMOVE
+	HT_RULE_REMOVE,
+	HT_RULE_RENAME
 } ht_rule_kind_t;
 
 typedef struct ht_rule {
 	ht_rule_kind_t kind;
-	char *name;
+	char *name;					/* source variable (SET/ADD/REMOVE/RENAME) */
+	char *new_name;				/* RENAME target (NULL otherwise) */
 	char *regexp;				/* optional rule regexp (NULL when absent) */
-	ht_template_t tpl;			/* value template (SET/ADD, CMP target for REMOVE) */
+	ht_template_t tpl;			/* value template (SET/ADD/RENAME, CMP target for REMOVE) */
 	char *value_text;			/* expanded template source, for logs/status */
 	switch_bool_t url_encode;	/* metadata value is URL-encoded (default true) */
 	switch_bool_t remove_always;/* REMOVE without value and regexp */
@@ -92,6 +94,7 @@ typedef struct ht_profile_rules {
 	 * true: the row is migrated as is (the proxy stays in the path).
 	 */
 	switch_bool_t allow_record_route;
+	ht_rule_t *renames;			/* <renames> (runs first, spec v2 7.8.9) */
 	ht_rule_t *vars;
 	ht_rule_t *adds;
 	ht_rule_t *removes;
@@ -140,6 +143,7 @@ typedef struct ht_config {
 	switch_bool_t esl_ack_lists;	/* include uuids_cleaned/uuids_failed in the ack, default TRUE */
 	int refs;					/* protected by the configuration mutex */
 	int n_profiles;
+	int n_renames;
 	int n_vars;
 	int n_adds;
 	int n_removes;

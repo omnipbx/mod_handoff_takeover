@@ -247,6 +247,7 @@ static void ht_rule_free(ht_rule_t *rule)
 
 	ht_template_free(&rule->tpl);
 	switch_safe_free(rule->name);
+	switch_safe_free(rule->new_name);
 	switch_safe_free(rule->regexp);
 	switch_safe_free(rule->value_text);
 	free(rule);
@@ -267,6 +268,7 @@ static void ht_profile_free(ht_profile_rules_t *pr)
 		return;
 	}
 
+	ht_rule_list_free(pr->renames);
 	ht_rule_list_free(pr->vars);
 	ht_rule_list_free(pr->adds);
 	ht_rule_list_free(pr->removes);
@@ -300,7 +302,8 @@ static void ht_config_free_inner(ht_config_t *cfg)
 
 typedef enum {
 	HT_PROFILE_NONE = -1,
-	HT_PROFILE_VARS = 0,
+	HT_PROFILE_RENAMES = 0,
+	HT_PROFILE_VARS,
 	HT_PROFILE_ADDS,
 	HT_PROFILE_REMOVES
 } ht_profile_section_t;
@@ -308,6 +311,12 @@ typedef enum {
 static ht_profile_section_t ht_profile_find_name(const ht_profile_rules_t *pr, const char *name)
 {
 	const ht_rule_t *r;
+
+	for (r = pr->renames; r; r = r->next) {
+		if (!strcmp(r->name, name)) {
+			return HT_PROFILE_RENAMES;
+		}
+	}
 
 	for (r = pr->vars; r; r = r->next) {
 		if (!strcmp(r->name, name)) {
@@ -337,6 +346,8 @@ static const char *ht_rule_kind_name(ht_rule_kind_t kind)
 		return "adds";
 	case HT_RULE_REMOVE:
 		return "removes";
+	case HT_RULE_RENAME:
+		return "renames";
 	case HT_RULE_SET:
 	default:
 		return "variables";
@@ -346,6 +357,8 @@ static const char *ht_rule_kind_name(ht_rule_kind_t kind)
 static const char *ht_profile_section_name(ht_profile_section_t sec)
 {
 	switch (sec) {
+	case HT_PROFILE_RENAMES:
+		return "renames";
 	case HT_PROFILE_VARS:
 		return "variables";
 	case HT_PROFILE_ADDS:
@@ -380,6 +393,7 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 										char *err, switch_size_t errlen)
 {
 	const char *name = switch_xml_attr(node, "name");
+	const char *new_name = switch_xml_attr(node, "new-name");
 	const char *value = switch_xml_attr(node, "value");
 	const char *regexp = switch_xml_attr(node, "regexp");
 	const char *urlenc = switch_xml_attr(node, "url-encode");
@@ -409,6 +423,14 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 		return SWITCH_STATUS_SUCCESS;
 	}
 
+	if (kind == HT_RULE_RENAME && !zstr(new_name) && ht_config_name_forbidden(new_name)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: %s: profile '%s/%s': rename target '%s' is protected, rule skipped\n",
+						  HT_CONF_NAME, pr->name, pr->direction, new_name);
+		cfg->n_skipped++;
+		return SWITCH_STATUS_SUCCESS;
+	}
+
 	if (ht_config_name_recovery_critical(name)) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
 						  "handoff_takeover: %s: profile '%s/%s': '%s' is recovery-critical, verify the rule\n",
@@ -416,36 +438,19 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	}
 
 	/*
-	 * Spec v2 7.8.7: duplicate/conflict policy -- WARNING on load and reload,
-	 * never a load failure (a single bad rule must not disable the whole
-	 * config):
-	 *   - the same name twice in one section: the first rule wins;
-	 *   - <variables> + <adds>/<removes>: <variables> wins;
-	 *   - <adds> + <removes>: allowed (remove runs before add, 7.8.9).
-	 * Sections are parsed in the order variables -> adds -> removes, so a
-	 * <variables> rule is always registered before a conflicting one.
+	 * Spec v2 7.8.7: rules are executed in document order. A name may carry
+	 * several rules (dispatch by regexp / fallback chains); a name match is
+	 * NEVER a reason to skip. Report it to the console only.
 	 */
 	{
 		ht_profile_section_t seen = ht_profile_find_name(pr, name);
-		switch_bool_t skip = SWITCH_FALSE;
 
 		if (seen != HT_PROFILE_NONE) {
-			skip = SWITCH_TRUE;
-
-			if ((kind == HT_RULE_REMOVE && seen == HT_PROFILE_ADDS) ||
-				(kind == HT_RULE_ADD && seen == HT_PROFILE_REMOVES)) {
-				skip = SWITCH_FALSE;
-			}
-		}
-
-		if (skip) {
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-							  "handoff_takeover: %s: profile '%s/%s': duplicate rule for '%s' "
-							  "(section=%s, kept=%s); rule skipped\n",
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+							  "handoff_takeover: %s: profile '%s/%s': additional rule for '%s' "
+							  "(section=%s, already in %s); executed in document order\n",
 							  HT_CONF_NAME, pr->name, pr->direction, name,
 							  ht_rule_kind_name(kind), ht_profile_section_name(seen));
-			cfg->n_skipped++;
-			return SWITCH_STATUS_SUCCESS;
 		}
 	}
 
@@ -453,6 +458,14 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 		if (regexp && zstr(value)) {
 			ht_conf_set_err(err, errlen,
 							"profile '%s/%s': <remove name=\"%s\"> has regexp but no value",
+							pr->name, pr->direction, name);
+			return SWITCH_STATUS_FALSE;
+		}
+	} else if (kind == HT_RULE_RENAME) {
+		/* <rename> requires the target name; value is optional (pure move). */
+		if (zstr(new_name)) {
+			ht_conf_set_err(err, errlen,
+							"profile '%s/%s': <rename name=\"%s\"> requires new-name",
 							pr->name, pr->direction, name);
 			return SWITCH_STATUS_FALSE;
 		}
@@ -468,7 +481,8 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 
 		switch_snprintf(tmp, sizeof(tmp), "profile '%s/%s': <%s name=\"%s\">: %s",
 						pr->name, pr->direction,
-						kind == HT_RULE_REMOVE ? "remove" : (kind == HT_RULE_ADD ? "add" : "variable"),
+						kind == HT_RULE_REMOVE ? "remove" :
+						(kind == HT_RULE_ADD ? "add" : (kind == HT_RULE_RENAME ? "rename" : "variable")),
 						name, err);
 		ht_conf_set_err(err, errlen, "%s", tmp);
 		return SWITCH_STATUS_FALSE;
@@ -506,6 +520,7 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	rule->kind = kind;
 	rule->url_encode = url_encode;
 	rule->name = ht_conf_strdup(name);
+	rule->new_name = (kind == HT_RULE_RENAME) ? ht_conf_strdup(new_name) : NULL;
 	rule->regexp = zstr(regexp) ? NULL : ht_conf_strdup(regexp);
 	/*
 	 * ALWAYS is "no value attribute at all" (spec v2 7.8.5). value="" is a
@@ -515,7 +530,7 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	rule->remove_always = (kind == HT_RULE_REMOVE && !rule->regexp && value == NULL)
 		? SWITCH_TRUE : SWITCH_FALSE;
 
-	if (!rule->name || (regexp && !rule->regexp)) {
+	if (!rule->name || (kind == HT_RULE_RENAME && !rule->new_name) || (regexp && !rule->regexp)) {
 		ht_rule_free(rule);
 		switch_safe_free(expanded);
 		ht_conf_set_err(err, errlen, "memory allocation failure");
@@ -526,7 +541,8 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 		if (ht_template_parse(expanded, &rule->tpl, tpl_err, sizeof(tpl_err)) != SWITCH_STATUS_SUCCESS) {
 			ht_conf_set_err(err, errlen, "profile '%s/%s': <%s name=\"%s\">: %s",
 							pr->name, pr->direction,
-							kind == HT_RULE_REMOVE ? "remove" : (kind == HT_RULE_ADD ? "add" : "variable"),
+							kind == HT_RULE_REMOVE ? "remove" :
+							(kind == HT_RULE_ADD ? "add" : (kind == HT_RULE_RENAME ? "rename" : "variable")),
 							name, tpl_err);
 			ht_rule_free(rule);
 			switch_safe_free(expanded);
@@ -539,6 +555,10 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	}
 
 	switch (kind) {
+	case HT_RULE_RENAME:
+		ht_rule_append(&pr->renames, rule);
+		cfg->n_renames++;
+		break;
 	case HT_RULE_ADD:
 		ht_rule_append(&pr->adds, rule);
 		cfg->n_adds++;
@@ -619,6 +639,14 @@ static switch_status_t ht_profile_from_xml(ht_config_t *cfg, switch_xml_t node,
 	}
 
 	cfg->n_profiles++;
+
+	if ((section = switch_xml_child(node, "renames"))) {
+		for (x = switch_xml_child(section, "rename"); x; x = x->next) {
+			if (ht_rule_from_xml(pr, HT_RULE_RENAME, x, cfg, err, errlen) != SWITCH_STATUS_SUCCESS) {
+				return SWITCH_STATUS_FALSE;
+			}
+		}
+	}
 
 	if ((section = switch_xml_child(node, "variables"))) {
 		for (x = switch_xml_child(section, "variable"); x; x = x->next) {
@@ -1193,10 +1221,10 @@ static switch_status_t ht_config_build(ht_config_t *cfg)
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 					  "handoff_takeover: configuration loaded from %s "
-					  "(profiles=%d vars=%d adds=%d removes=%d skipped=%d "
+					  "(profiles=%d renames=%d vars=%d adds=%d removes=%d skipped=%d "
 					  "queries=%d fragments=%d mode=%s ports=%s probe=%s "
 					  "esl-user=%s esl-port=%d esl-timeout=%dms)\n",
-					  cfg->path, cfg->n_profiles, cfg->n_vars, cfg->n_adds,
+					  cfg->path, cfg->n_profiles, cfg->n_renames, cfg->n_vars, cfg->n_adds,
 					  cfg->n_removes, cfg->n_skipped, cfg->n_queries,
 					  cfg->n_fragments,
 					  zstr(cfg->sql_mode) ? "select-then-update" : cfg->sql_mode,
