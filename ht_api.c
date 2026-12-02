@@ -25,6 +25,7 @@
 #include "ht_config.h"
 #include "ht_history.h"
 #include "ht_sessions.h"
+#include "ht_recover.h"
 
 static int ht_claim_count(void)
 {
@@ -175,6 +176,9 @@ switch_status_t ht_api_help(switch_stream_handle_t *stream)
 						   "  list reset                        clear the history\n"
 						   "  reload                            re-read handoff_takeover.conf.xml\n"
 						   "  debug on|off                      enable/disable DEBUG logging (default off)\n"
+						   "  test <variables>...</variables> <profile ...>...</profile>\n"
+						   "                                    apply a profile rule block to a metadata\n"
+						   "                                    fragment and print the result (dry run)\n"
 						   "  version                           show version\n"
 						   "  help                              this list\n");
 	stream->write_function(stream, "Notes:\n");
@@ -441,6 +445,173 @@ switch_status_t ht_api_reload(switch_stream_handle_t *stream)
 	}
 
 	return SWITCH_STATUS_SUCCESS;
+}
+
+static int ht_api_rule_count(const ht_rule_t *r)
+{
+	int n = 0;
+
+	for (; r; r = r->next) {
+		n++;
+	}
+
+	return n;
+}
+
+static char *ht_api_skip_ws(char *p)
+{
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+		p++;
+	}
+
+	return p;
+}
+
+/*
+ * Spec v2 8.12: `test <variables>...</variables> <profile ...>...</profile>`.
+ * The profile block is parsed by the real config parser (ht_config_parse_profile)
+ * and its rules are applied by the same pass as a live takeover
+ * (ht_recover_apply_rules), so the result matches production behaviour.
+ * Builtin media rewrite and the sip_invite_record_route gate are not applied:
+ * this command tests the configured rules only.
+ */
+switch_status_t ht_api_test(switch_stream_handle_t *stream, const char *args)
+{
+	char *buf = NULL, *p, *var_xml = NULL, *prof_xml, *close;
+	switch_xml_t var_root = NULL, variables = NULL, prof_root = NULL, prof = NULL;
+	ht_profile_rules_t *rules = NULL;
+	ht_recovery_ctx_t rctx;
+	char err[256] = "";
+	char *out = NULL;
+
+	if (zstr(args)) {
+		stream->write_function(stream, "-USAGE: %s\n", HT_TEST_SYNTAX);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (!(buf = strdup(args))) {
+		stream->write_function(stream, "-ERR memory allocation failure\n");
+		return SWITCH_STATUS_MEMERR;
+	}
+
+	p = ht_api_skip_ws(buf);
+
+	if (strncmp(p, "<variables", 10)) {
+		stream->write_function(stream, "-ERR expected <variables>...</variables> first\n");
+		goto fail;
+	}
+
+	if (!(close = strstr(p, "</variables>"))) {
+		stream->write_function(stream, "-ERR unterminated <variables> block\n");
+		goto fail;
+	}
+
+	close += strlen("</variables>");
+	/*
+	 * Copy the <variables> block out instead of writing a NUL at *close:
+	 * with no whitespace between the blocks (*close == '<') that would eat
+	 * the first byte of <profile>.
+	 */
+	{
+		size_t varlen = (size_t)(close - p);
+
+		if (!(var_xml = malloc(varlen + 1))) {
+			stream->write_function(stream, "-ERR memory allocation failure\n");
+			goto fail;
+		}
+
+		memcpy(var_xml, p, varlen);
+		var_xml[varlen] = '\0';
+	}
+	prof_xml = ht_api_skip_ws(close);
+
+	if (strncmp(prof_xml, "<profile", 8)) {
+		stream->write_function(stream, "-ERR expected <profile ...>...</profile> after <variables>\n");
+		goto fail;
+	}
+
+	if (!(prof_root = switch_xml_parse_str_dup(prof_xml))) {
+		stream->write_function(stream, "-ERR <profile> is not well-formed XML\n");
+		goto fail;
+	}
+
+	prof = prof_root;
+
+	if (strcmp(prof->name, "profile")) {
+		if (!(prof = switch_xml_child(prof_root, "profile"))) {
+			stream->write_function(stream, "-ERR no <profile> element found\n");
+			goto fail;
+		}
+	}
+
+	if (ht_config_parse_profile(prof, &rules, err, sizeof(err)) != SWITCH_STATUS_SUCCESS) {
+		/* err is a char[]: switch_str_nil(err) would trip -Werror=address */
+		stream->write_function(stream, "-ERR profile: %s\n",
+							   err[0] ? err : "invalid <profile>");
+		goto fail;
+	}
+
+	if (!(var_root = switch_xml_parse_str_dup(var_xml))) {
+		stream->write_function(stream, "-ERR <variables> is not well-formed XML\n");
+		goto fail;
+	}
+
+	variables = var_root;
+
+	if (strcmp(variables->name, "variables")) {
+		if (!(variables = switch_xml_child(var_root, "variables"))) {
+			stream->write_function(stream, "-ERR no <variables> element found\n");
+			goto fail;
+		}
+	}
+
+	memset(&rctx, 0, sizeof(rctx));
+	rctx.uuid = "test";
+	rctx.hostname = "test";
+	rctx.profile_name = rules->name;
+	rctx.runtime_uuid = "test";
+	rctx.technology = HT_TECHNOLOGY;
+	rctx.takeover = "1";
+	rctx.switchs_uuid = zstr(ht_globals.switchs_uuid) ? "test" : ht_globals.switchs_uuid;
+	rctx.source_switchs_uuid = "test";
+	rctx.source_local_ip = "127.0.0.1";
+
+	ht_recover_apply_rules(variables, rules, &rctx, rules->name, rules->direction);
+
+	if (!(out = switch_xml_toxml_nolock(var_root, SWITCH_FALSE))) {
+		stream->write_function(stream, "-ERR cannot serialize the result\n");
+		goto fail;
+	}
+
+	stream->write_function(stream,
+						   "+OK profile=%s direction=%s allow-record-route=%s "
+						   "rules={renames:%d variables:%d removes:%d adds:%d}\n",
+						   rules->name, rules->direction,
+						   rules->allow_record_route ? "true" : "false",
+						   ht_api_rule_count(rules->renames),
+						   ht_api_rule_count(rules->vars),
+						   ht_api_rule_count(rules->removes),
+						   ht_api_rule_count(rules->adds));
+	stream->write_function(stream, "%s\n", out);
+
+	ht_profile_rules_free(rules);
+	switch_xml_free(prof_root);
+	switch_xml_free(var_root);
+	switch_safe_free(out);
+	switch_safe_free(var_xml);
+	free(buf);
+
+	return SWITCH_STATUS_SUCCESS;
+
+	 fail:
+	ht_profile_rules_free(rules);
+	switch_xml_free(prof_root);
+	switch_xml_free(var_root);
+	switch_safe_free(out);
+	switch_safe_free(var_xml);
+	free(buf);
+
+	return SWITCH_STATUS_FALSE;
 }
 
 switch_status_t ht_api_version(switch_stream_handle_t *stream)

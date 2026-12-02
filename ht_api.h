@@ -44,4 +44,13 @@ switch_status_t ht_api_list_sessions(switch_stream_handle_t *stream);
 /* reload handoff_takeover.conf.xml + in-process reloadxml (spec v2 8.7) */
 switch_status_t ht_api_reload(switch_stream_handle_t *stream);
 
+/*
+ * test <variables>...</variables> <profile name="..." direction="...">...</profile>
+ * (spec v2 8.12): parse a standalone profile block with the real config
+ * parser, apply its <renames>/<variables>/<removes>/<adds> to the given
+ * metadata <variables> fragment and print the resulting XML (or an error).
+ * `args` is everything after the `test` token (may contain spaces).
+ */
+switch_status_t ht_api_test(switch_stream_handle_t *stream, const char *args);
+
 #endif /* _HT_API_H_ */

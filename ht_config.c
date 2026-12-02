@@ -716,6 +716,52 @@ static switch_status_t ht_profile_from_xml(ht_config_t *cfg, switch_xml_t node,
 }
 
 /* ------------------------------------------------------------------ */
+/* Standalone <profile> for `handoff_takeover test` (spec v2 8.12)    */
+/* ------------------------------------------------------------------ */
+
+void ht_profile_rules_free(ht_profile_rules_t *pr)
+{
+	ht_profile_free(pr);
+}
+
+switch_status_t ht_config_parse_profile(switch_xml_t node, ht_profile_rules_t **out,
+										char *err, switch_size_t errlen)
+{
+	ht_config_t tmp;
+	switch_status_t st;
+
+	if (!out) {
+		ht_conf_set_err(err, errlen, "internal: no output");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*out = NULL;
+
+	if (!node) {
+		ht_conf_set_err(err, errlen, "no <profile> element");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	/*
+	 * The counters in ht_config_t are only used by the load summary; a stack
+	 * instance keeps the parser unchanged and leaves the live config alone.
+	 */
+	memset(&tmp, 0, sizeof(tmp));
+
+	st = ht_profile_from_xml(&tmp, node, err, errlen);
+
+	if (st != SWITCH_STATUS_SUCCESS) {
+		ht_profile_free(tmp.profiles);
+		return st;
+	}
+
+	*out = tmp.profiles;
+	tmp.profiles = NULL;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* <queries> (spec v2 13.5)                                           */
 /* ------------------------------------------------------------------ */
 

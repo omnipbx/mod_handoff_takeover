@@ -194,6 +194,18 @@ switch_status_t ht_config_reload(char *err, switch_size_t errlen, switch_bool_t 
 const ht_profile_rules_t *ht_config_find(const ht_config_t *cfg,
 										 const char *profile, const char *direction);
 
+/*
+ * Parse a standalone <profile name="..." direction="...">...</profile>
+ * element (the same shape as inside <profiles> of handoff_takeover.conf.xml)
+ * into an independent rules block. Used by `handoff_takeover test` so the
+ * operator can exercise the real parser without reloading the config.
+ * On success the caller owns *out and releases it with
+ * ht_profile_rules_free(); on failure err[] is filled.
+ */
+switch_status_t ht_config_parse_profile(switch_xml_t node, ht_profile_rules_t **out,
+										char *err, switch_size_t errlen);
+void ht_profile_rules_free(ht_profile_rules_t *pr);
+
 /* <query id="..."> lookup (spec v2 13.5); NULL when not configured. */
 const ht_sql_query_t *ht_config_query(const ht_config_t *cfg, const char *id);
 
