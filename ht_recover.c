@@ -876,6 +876,48 @@ static void ht_apply_rename_rule(switch_xml_t variables, const ht_rule_t *rule,
 	free(old_plain);
 }
 
+/* ------------------------------------------------------------------ */
+/* Shared rule pass: <renames> -> <variables> -> <removes> -> <adds>  */
+/* ------------------------------------------------------------------ */
+
+/*
+	* Spec v2 7.8.9. Every rule is applied in document order; a name may carry
+	* several rules (dispatch by regexp / fallback). <renames> runs first so a
+	* value can be transformed and moved into a new field before the source is
+	* dropped; the source is consumed only on success, so a non-matching rule
+	* leaves it for the next one. <removes> runs before <adds> so `remove X` +
+	* `add X` still means "rewrite from scratch".
+	*
+	* Used by both the live pass and `handoff_takeover test`.
+	*/
+void ht_recover_apply_rules(switch_xml_t variables, const ht_profile_rules_t *rules,
+							const ht_recovery_ctx_t *rctx,
+							const char *profile, const char *direction)
+{
+	const ht_rule_t *r;
+
+	if (!variables || !rules || !rctx) {
+		return;
+	}
+
+	for (r = rules->renames; r; r = r->next) {
+		ht_apply_rename_rule(variables, r, rctx, rctx->uuid, profile, direction,
+							 rules->allow_record_route);
+	}
+
+	for (r = rules->vars; r; r = r->next) {
+		ht_apply_set_rule(variables, r, rctx, rctx->uuid, profile, direction);
+	}
+
+	for (r = rules->removes; r; r = r->next) {
+		ht_apply_remove_rule(variables, r, rctx, rctx->uuid, profile, direction);
+	}
+
+	for (r = rules->adds; r; r = r->next) {
+		ht_apply_add_rule(variables, r, rctx, rctx->uuid, profile, direction);
+	}
+}
+
 /*
 	* Rewrites recovery.metadata before the recovery pass.
  *
@@ -899,7 +941,6 @@ static switch_status_t ht_rewrite_metadata(char *meta,
 	char *xml_text = NULL;
 	const char *lip, *lport, *vport, *direction, *meta_profile, *old_adv;
 	const ht_profile_rules_t *rules = NULL;
-	const ht_rule_t *r;
 	switch_bool_t mux;
 	char port_buf[16];
 	int port_val, new_port;
@@ -1078,32 +1119,8 @@ static switch_status_t ht_rewrite_metadata(char *meta,
 							  "block, variable rules are not applied\n", profile_column, direction);
 		}
 	} else {
-		/*
-		 * Spec v2 7.8.9: <renames> -> <variables> -> <removes> -> <adds>.
-		 *
-		 * Every rule is applied in document order; a name may carry several
-		 * rules (dispatch by regexp / fallback). <renames> runs first so a
-		 * value can be transformed and moved into a new field before the
-		 * source is dropped; the source is consumed only on success, so a
-		 * non-matching rule leaves it for the next one. <removes> runs before
-		 * <adds> so `remove X` + `add X` still means "rewrite from scratch".
-		 */
-		for (r = rules->renames; r; r = r->next) {
-			ht_apply_rename_rule(variables, r, rctx, rctx->uuid, profile_column, direction,
-								 rules->allow_record_route);
-		}
-
-		for (r = rules->vars; r; r = r->next) {
-			ht_apply_set_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
-		}
-
-		for (r = rules->removes; r; r = r->next) {
-			ht_apply_remove_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
-		}
-
-		for (r = rules->adds; r; r = r->next) {
-			ht_apply_add_rule(variables, r, rctx, rctx->uuid, profile_column, direction);
-		}
+		/* spec v2 7.8.9: renames -> variables -> removes -> adds */
+		ht_recover_apply_rules(variables, rules, rctx, profile_column, direction);
 	}
 
 	if (!(xml_text = switch_xml_toxml_nolock(cdr, SWITCH_FALSE))) {

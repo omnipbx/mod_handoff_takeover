@@ -23,6 +23,7 @@
  *
  *   handoff_takeover takeover <switchs_uuid> [quota]
  *   handoff_takeover <uuid> [profile]        (not implemented in 2.0.0 yet)
+ *   handoff_takeover test <variables>...</variables> <profile ...>...</profile>
  *   handoff_takeover status
  *   handoff_takeover version
  *   handoff_takeover help
@@ -194,6 +195,30 @@ SWITCH_STANDARD_API(ht_api_function)
 	if (!(mycmd = strdup(cmd))) {
 		stream->write_function(stream, "-ERR memory allocation failure\n");
 		return SWITCH_STATUS_SUCCESS;
+	}
+
+	/*
+	 * `test` must be handled before switch_separate_string(): both payloads
+	 * are XML and contain spaces. It is therefore parsed from the raw command
+	 * as "<variables>...</variables> <profile ...>...</profile>".
+	 */
+	{
+		char *p = mycmd;
+
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+
+		if (!strncasecmp(p, "test", 4) && (p[4] == '\0' || p[4] == ' ' || p[4] == '\t')) {
+			char *rest = p + 4;
+
+			while (*rest == ' ' || *rest == '\t') {
+				rest++;
+			}
+
+			ht_api_test(stream, rest);
+			goto done;
+		}
 	}
 
 	argc = switch_separate_string(mycmd, ' ', argv, (sizeof(argv) / sizeof(argv[0])));
@@ -414,7 +439,8 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_handoff_takeover_load)
 
 	SWITCH_ADD_API(api_interface, HT_API_NAME,
 				   "Take over recovery sessions of a cluster node via sofia recovery (v2)",
-				   ht_api_function, HT_TAKEOVER_SYNTAX " | " HT_ONE_SYNTAX " | " HT_PURGE_SYNTAX);
+				   ht_api_function, HT_TAKEOVER_SYNTAX " | " HT_ONE_SYNTAX " | " HT_PURGE_SYNTAX
+				   " | " HT_TEST_SYNTAX);
 
 	return SWITCH_STATUS_SUCCESS;
 }

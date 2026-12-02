@@ -479,6 +479,7 @@ handoff_takeover list sessions
 handoff_takeover list reset
 handoff_takeover reload
 handoff_takeover debug on|off
+handoff_takeover test <variables>...</variables> <profile ...>...</profile>
 handoff_takeover version
 handoff_takeover help
 ```
@@ -510,7 +511,16 @@ freeswitch@node02> handoff_takeover list sessions
 uuid                                  local_media_ip:port                       local_video_ip:port                       rtcp-mux  uuid (partner)
 1aae4a8d-...-650f                    (192.168.92.102:21472)                    -                                         -         dc7b4bfb-...-79c3
 dc7b4bfb-...-79c3                    (192.168.92.102:22132)                    -                                         -         1aae4a8d-...-650f
+
+freeswitch@node02> handoff_takeover test '<variables><sip_cseq>855</sip_cseq></variables>' '<profile name="internal" direction="outbound" allow-record-route="false"><renames><rename name="sip_cseq" new-name="sip_invite_cseq" increment="+1" url-encode="true"/></renames></profile>'
++OK profile=internal direction=outbound allow-record-route=false rules={renames:1 variables:0 removes:0 adds:0}
+<variables>
+  <sip_invite_cseq>856</sip_invite_cseq>
+</variables>
 ```
+
+Команда `test` прогоняет реальную комбинацию секций `<renames>`/`<variables>`/
+`<removes>`/`<adds>` на фрагменте metadata, не трогая конфиг и БД (спека §8.12).
 
 ### 5.2. Отчёт `purge`
 

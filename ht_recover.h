@@ -22,6 +22,8 @@
 #define _HT_RECOVER_H_
 
 #include "mod_handoff_takeover.h"
+#include "ht_config.h"
+#include "ht_template.h"
 
 /*
  * Comma-separated uuid list for events/logs (spec v2 11.2). The buffer grows
@@ -54,5 +56,18 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 								   int *recovered, int *verified, int *cleaned,
 								   ht_uuid_csv_t *ok, ht_uuid_csv_t *fail,
 								   switch_stream_handle_t *stream);
+
+/*
+ * Apply one parsed rule block to a <variables> element in document order
+ * (spec v2 7.8.9): <renames> -> <variables> -> <removes> -> <adds>.
+ *
+ * Shared by the live recovery pass (ht_rewrite_metadata) and the
+ * `handoff_takeover test` API command, so the test exercises exactly the
+ * same code path as a real takeover. `rctx` must be non-NULL; `profile` and
+ * `direction` are used for logs only.
+ */
+void ht_recover_apply_rules(switch_xml_t variables, const ht_profile_rules_t *rules,
+							const ht_recovery_ctx_t *rctx,
+							const char *profile, const char *direction);
 
 #endif /* _HT_RECOVER_H_ */

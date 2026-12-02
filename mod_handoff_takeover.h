@@ -66,6 +66,7 @@
 #define HT_ONE_SYNTAX      "<uuid> [profile]"
 #define HT_PURGE_SYNTAX    "purge <uuid>|<uuid,uuid,...>|all"
 #define HT_LIST_SYNTAX     "list show [json] | list sessions | list reset"
+#define HT_TEST_SYNTAX     "test <variables>...</variables> <profile name=\"...\" direction=\"...\">...</profile>"
 
 /* recovery.metadata is CDR-like XML; same cap as the core track() buffer */
 #define HT_METADATA_BUFFER_LEN (256 * 1024)
