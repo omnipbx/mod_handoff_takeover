@@ -1312,6 +1312,47 @@ static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
 	ht_esl_result_free(&res);
 }
 
+/* ------------------------------------------------------------------ */
+/* sessions_purge fan-out by (source_local_ip, source_switchs_uuid)    */
+/* ------------------------------------------------------------------ */
+
+/*
+	* A batch may contain rows claimed from different source nodes (leftovers of
+	* earlier runs). Each destination must receive only its own uuids, and host
+	* and source uuid must come from the SAME row (spec v2 11.2).
+	*/
+struct ht_purge_group {
+	char host[64];
+	char source_uuid[64];
+	ht_uuid_csv_t csv;
+};
+
+static int ht_purge_group_add(struct ht_purge_group *groups, int *n_groups, int max,
+							  const char *host, const char *source_uuid, const char *uuid)
+{
+	const char *h = switch_str_nil(host);
+	const char *s = switch_str_nil(source_uuid);
+	int i;
+
+	for (i = 0; i < *n_groups; i++) {
+		if (!strcmp(groups[i].host, h) && !strcmp(groups[i].source_uuid, s)) {
+			ht_uuid_csv_add(&groups[i].csv, uuid);
+			return 0;
+		}
+	}
+
+	if (*n_groups >= max) {
+		return -1;
+	}
+
+	switch_copy_string(groups[*n_groups].host, h, sizeof(groups[*n_groups].host));
+	switch_copy_string(groups[*n_groups].source_uuid, s, sizeof(groups[*n_groups].source_uuid));
+	ht_uuid_csv_add(&groups[*n_groups].csv, uuid);
+	(*n_groups)++;
+
+	return 0;
+}
+
 switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filter_t *filter,
 								   int *recovered, int *verified, int *cleaned,
 								   ht_uuid_csv_t *ok, ht_uuid_csv_t *fail,
@@ -1328,7 +1369,8 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 	const char *my = ht_globals.switchs_uuid;
 	ht_ports_t *ports = NULL;
 	ht_ports_stats_t pstats;
-	ht_uuid_csv_t purge_csv = { 0 };
+	struct ht_purge_group *groups = NULL;
+	int n_groups = 0;
 	int i, rewritten = 0, skipped = 0, deferred_n = 0;
 
 	*recovered = 0;
@@ -1387,6 +1429,12 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 	}
 
 	if (!rs || !rs->rows) {
+		HT_WRITE(stream, "-ERR memory allocation failure\n");
+		goto done;
+	}
+
+	/* one group per distinct (host, source uuid); bounded by the row cap */
+	if (!(groups = calloc(HT_MAX_ROWS, sizeof(*groups)))) {
 		HT_WRITE(stream, "-ERR memory allocation failure\n");
 		goto done;
 	}
@@ -1487,11 +1535,19 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 			rewritten++;
 			/*
 			 * The row is rewritten and will be resurrected: the source must
-			 * drop its live copy (spec v2 11.2). Collected in the same pass,
-			 * no second DB read. Added only after the confirmed UPDATE, so a
-			 * failed write never purges a session that will not come back.
+			 * drop its live copy (spec v2 11.2). Added only after the confirmed
+			 * UPDATE, so a failed write never purges a session that will not
+			 * come back. Grouped by the row's own (host, source uuid).
 			 */
-			ht_uuid_csv_add(&purge_csv, rs->rows[i].uuid);
+			if (ht_purge_group_add(groups, &n_groups, HT_MAX_ROWS,
+								   rs->rows[i].source_local_ip,
+								   rs->rows[i].source_switchs_uuid,
+								   rs->rows[i].uuid) != 0) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "handoff_takeover: profile %s: too many purge destinations, "
+								  "%s is not reported to the source\n",
+								  profile_name, rs->rows[i].uuid);
+			}
 		} else {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "handoff_takeover: metadata update failed for %s: %s\n",
@@ -1508,40 +1564,31 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 	 * pass (spec v2 11.2). Best effort: if the source is unreachable it is
 	 * most likely dead, which is the normal failure case.
 	 */
-	if (purge_csv.n > 0) {
-		const char *src_host = NULL;
-		const char *src_uuid = NULL;
+	for (i = 0; i < n_groups; i++) {
+		struct ht_purge_group *g = &groups[i];
 
-		for (i = 0; i < rs->n; i++) {
-			if (zstr(src_host) && !zstr(rs->rows[i].source_local_ip)) {
-				src_host = rs->rows[i].source_local_ip;
-			}
-			if (zstr(src_uuid) && !zstr(rs->rows[i].source_switchs_uuid)) {
-				src_uuid = rs->rows[i].source_switchs_uuid;
-			}
-			if (!zstr(src_host) && !zstr(src_uuid)) {
-				break;
-			}
+		if (g->csv.n <= 0) {
+			continue;
 		}
 
-		if (zstr(src_host)) {
+		if (zstr(g->host)) {
 			switch_bool_t ack_lists = (cfg && !cfg->esl_ack_lists) ? SWITCH_FALSE : SWITCH_TRUE;
 
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "handoff_takeover: profile %s: no source_local_ip, cannot "
 							  "ask the source to purge %d session(s)\n",
-							  profile_name, purge_csv.n);
+							  profile_name, g->csv.n);
 
 			/*
 			 * No host to connect to: report the same machine-readable signal
 			 * a failed connect produces, so the purge outcome is never silent.
 			 */
-			ht_fire_source_unreachable(src_uuid, ht_globals.switchs_uuid, "", 0,
-									   "no source_local_ip", purge_csv.n, "fail connect");
-			ht_fire_purge_done(src_uuid, ht_globals.switchs_uuid, "", purge_csv.buf,
-							   0, purge_csv.n, ack_lists, "fail connect");
+			ht_fire_source_unreachable(g->source_uuid, ht_globals.switchs_uuid, "", 0,
+									   "no source_local_ip", g->csv.n, "fail connect");
+			ht_fire_purge_done(g->source_uuid, ht_globals.switchs_uuid, "", g->csv.buf,
+							   0, g->csv.n, ack_lists, "fail connect");
 		} else {
-			ht_notify_source_purge(cfg, src_host, src_uuid, purge_csv.buf, purge_csv.n);
+			ht_notify_source_purge(cfg, g->host, g->source_uuid, g->csv.buf, g->csv.n);
 		}
 	}
 
@@ -1573,6 +1620,24 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 	for (i = 0; i < rs->n; i++) {
 		if (rs->rows[i].alive) {
 			ht_cleanup_source_rows(db, rs->rows[i].uuid, rs->rows[i].hostname);
+
+			/*
+			 * Spec v2 6.3: delete the recovery row only after the session is
+			 * confirmed alive. Rows that were not resurrected stay claimed for
+			 * diagnostics/retry. `rewritten > 0` means the recovery pass ran
+			 * for this profile; otherwise a pre-existing local session must
+			 * not consume the row.
+			 */
+			if (rewritten > 0) {
+				sql = switch_mprintf("delete from recovery where uuid='%q' and hostname='%q' "
+									 "and profile_name='%q' and takeover=1 and switchs_uuid='%q'",
+									 rs->rows[i].uuid, rs->rows[i].hostname,
+									 profile_name, my);
+				if (sql) {
+					switch_cache_db_execute_sql(db, sql, NULL);
+					switch_safe_free(sql);
+				}
+			}
 
 			if (cleaned) {
 				(*cleaned)++;
@@ -1618,7 +1683,13 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 	/* reservations that never reached a session are a leak (spec v2 7.4.5) */
 	ht_ports_release_unused(ports);
 	ht_ports_destroy(&ports);
-	ht_uuid_csv_free(&purge_csv);
+
+	if (groups) {
+	 for (i = 0; i < n_groups; i++) {
+	 	ht_uuid_csv_free(&groups[i].csv);
+	 }
+	 free(groups);
+	}
 
 	if (rs) {
 		if (rs->rows) {

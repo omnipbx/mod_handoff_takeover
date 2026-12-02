@@ -254,8 +254,10 @@
                 ON get_aleg_bond(a.metadata) = b.uuid
                AND b.switchs_uuid = ${source}
                AND b.technology = ${technology}
+               AND b.takeover = 0
              WHERE a.switchs_uuid = ${source}
                AND a.technology = ${technology}
+               AND a.takeover = 0
                AND a.runtime_uuid != ${runtime_uuid}
           ) AS calls
          WHERE aleg_uuid = ${uuid} OR bleg_uuid = ${uuid}
@@ -269,8 +271,10 @@
                 ON get_aleg_bond(a.metadata) = b.uuid
                AND b.switchs_uuid = ${source}
                AND b.technology = ${technology}
+               AND b.takeover = 0
              WHERE a.switchs_uuid = ${source}
                AND a.technology = ${technology}
+               AND a.takeover = 0
                AND a.runtime_uuid != ${runtime_uuid}
           ) AS calls
          WHERE (aleg_uuid = ${uuid} OR bleg_uuid = ${uuid})
@@ -291,8 +295,10 @@
                 ON get_aleg_bond(a.metadata) = b.uuid
                AND b.switchs_uuid = ${source}
                AND b.technology = ${technology}
+               AND b.takeover = 0
              WHERE a.switchs_uuid = ${source}
                AND a.technology = ${technology}
+               AND a.takeover = 0
                AND a.runtime_uuid != ${runtime_uuid}
           ) AS calls
          WHERE (aleg_uuid = ${uuid} AND aleg_profile = ${profile})
@@ -307,8 +313,10 @@
                 ON get_aleg_bond(a.metadata) = b.uuid
                AND b.switchs_uuid = ${source}
                AND b.technology = ${technology}
+               AND b.takeover = 0
              WHERE a.switchs_uuid = ${source}
                AND a.technology = ${technology}
+               AND a.takeover = 0
                AND a.runtime_uuid != ${runtime_uuid}
           ) AS calls
          WHERE ((aleg_uuid = ${uuid} AND aleg_profile = ${profile})
@@ -334,13 +342,15 @@
                     ON get_aleg_bond(a.metadata) = b.uuid
                    AND b.switchs_uuid = ${source}
                    AND b.technology = ${technology}
+                   AND b.takeover = 0
                  WHERE a.switchs_uuid = ${source}
                    AND a.technology = ${technology}
+                   AND a.takeover = 0
                    AND a.runtime_uuid != ${runtime_uuid}
               ) AS calls
           ) AS numbered
          WHERE (running_legs - leg_count) < ${quota}
-        UNION
+         UNION
         SELECT bleg_uuid AS uuid, bleg_profile AS profile_name
           FROM (
             SELECT aleg_uuid, aleg_profile, bleg_uuid, bleg_profile, leg_count,
@@ -354,8 +364,10 @@
                     ON get_aleg_bond(a.metadata) = b.uuid
                    AND b.switchs_uuid = ${source}
                    AND b.technology = ${technology}
+                   AND b.takeover = 0
                  WHERE a.switchs_uuid = ${source}
                    AND a.technology = ${technology}
+                   AND a.takeover = 0
                    AND a.runtime_uuid != ${runtime_uuid}
               ) AS calls
           ) AS numbered

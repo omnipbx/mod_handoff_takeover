@@ -119,6 +119,8 @@ switch_status_t ht_sessions_snapshot(switch_memory_pool_t *pool, int cap, ht_ses
 		if (!out->items) {
 			return SWITCH_STATUS_MEMERR;
 		}
+
+		out->from_pool = SWITCH_TRUE;
 	}
 
 	if (!(matches = switch_core_session_findall())) {
@@ -213,10 +215,15 @@ void ht_sessions_free(ht_sessions_t *s)
 		return;
 	}
 
-	free(s->items);
+	/* pool memory is owned by the pool; only the malloc form may be freed */
+	if (!s->from_pool) {
+		free(s->items);
+	}
+
 	s->items = NULL;
 	s->n = 0;
 	s->truncated = 0;
+	s->from_pool = SWITCH_FALSE;
 }
 
 const ht_session_snap_t *ht_sessions_find(const ht_sessions_t *s, const char *uuid)

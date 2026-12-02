@@ -458,15 +458,6 @@ static int ht_api_rule_count(const ht_rule_t *r)
 	return n;
 }
 
-static char *ht_api_skip_ws(char *p)
-{
-	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-		p++;
-	}
-
-	return p;
-}
-
 /*
  * Spec v2 8.12: `test <variables>...</variables> <profile ...>...</profile>`.
  * The profile block is parsed by the real config parser (ht_config_parse_profile)
@@ -477,8 +468,8 @@ static char *ht_api_skip_ws(char *p)
  */
 switch_status_t ht_api_test(switch_stream_handle_t *stream, const char *args)
 {
-	char *buf = NULL, *p, *var_xml = NULL, *prof_xml, *close;
-	switch_xml_t var_root = NULL, variables = NULL, prof_root = NULL, prof = NULL;
+	char *wrapped = NULL;
+	switch_xml_t root = NULL, variables = NULL, prof = NULL;
 	ht_profile_rules_t *rules = NULL;
 	ht_recovery_ctx_t rctx;
 	char err[256] = "";
@@ -489,59 +480,30 @@ switch_status_t ht_api_test(switch_stream_handle_t *stream, const char *args)
 		return SWITCH_STATUS_FALSE;
 	}
 
-	if (!(buf = strdup(args))) {
+	/*
+	 * Wrap both fragments in a synthetic root: let the XML parser (not a
+	 * substring search) find the block boundary. A CDATA value may legally
+	 * contain the literal text "</variables>", which strstr() would mistake
+	 * for the end of the block.
+	 */
+	if (!(wrapped = switch_mprintf("<root>%s</root>", args))) {
 		stream->write_function(stream, "-ERR memory allocation failure\n");
 		return SWITCH_STATUS_MEMERR;
 	}
 
-	p = ht_api_skip_ws(buf);
-
-	if (strncmp(p, "<variables", 10)) {
-		stream->write_function(stream, "-ERR expected <variables>...</variables> first\n");
+	if (!(root = switch_xml_parse_str_dup(wrapped))) {
+		stream->write_function(stream, "-ERR <variables>/<profile> are not well-formed XML\n");
 		goto fail;
 	}
 
-	if (!(close = strstr(p, "</variables>"))) {
-		stream->write_function(stream, "-ERR unterminated <variables> block\n");
+	if (!(variables = switch_xml_child(root, "variables"))) {
+		stream->write_function(stream, "-ERR no <variables> element found\n");
 		goto fail;
 	}
 
-	close += strlen("</variables>");
-	/*
-	 * Copy the <variables> block out instead of writing a NUL at *close:
-	 * with no whitespace between the blocks (*close == '<') that would eat
-	 * the first byte of <profile>.
-	 */
-	{
-		size_t varlen = (size_t)(close - p);
-
-		if (!(var_xml = malloc(varlen + 1))) {
-			stream->write_function(stream, "-ERR memory allocation failure\n");
-			goto fail;
-		}
-
-		memcpy(var_xml, p, varlen);
-		var_xml[varlen] = '\0';
-	}
-	prof_xml = ht_api_skip_ws(close);
-
-	if (strncmp(prof_xml, "<profile", 8)) {
-		stream->write_function(stream, "-ERR expected <profile ...>...</profile> after <variables>\n");
+	if (!(prof = switch_xml_child(root, "profile"))) {
+		stream->write_function(stream, "-ERR no <profile> element found\n");
 		goto fail;
-	}
-
-	if (!(prof_root = switch_xml_parse_str_dup(prof_xml))) {
-		stream->write_function(stream, "-ERR <profile> is not well-formed XML\n");
-		goto fail;
-	}
-
-	prof = prof_root;
-
-	if (strcmp(prof->name, "profile")) {
-		if (!(prof = switch_xml_child(prof_root, "profile"))) {
-			stream->write_function(stream, "-ERR no <profile> element found\n");
-			goto fail;
-		}
 	}
 
 	if (ht_config_parse_profile(prof, &rules, err, sizeof(err)) != SWITCH_STATUS_SUCCESS) {
@@ -549,20 +511,6 @@ switch_status_t ht_api_test(switch_stream_handle_t *stream, const char *args)
 		stream->write_function(stream, "-ERR profile: %s\n",
 							   err[0] ? err : "invalid <profile>");
 		goto fail;
-	}
-
-	if (!(var_root = switch_xml_parse_str_dup(var_xml))) {
-		stream->write_function(stream, "-ERR <variables> is not well-formed XML\n");
-		goto fail;
-	}
-
-	variables = var_root;
-
-	if (strcmp(variables->name, "variables")) {
-		if (!(variables = switch_xml_child(var_root, "variables"))) {
-			stream->write_function(stream, "-ERR no <variables> element found\n");
-			goto fail;
-		}
 	}
 
 	memset(&rctx, 0, sizeof(rctx));
@@ -578,7 +526,7 @@ switch_status_t ht_api_test(switch_stream_handle_t *stream, const char *args)
 
 	ht_recover_apply_rules(variables, rules, &rctx, rules->name, rules->direction);
 
-	if (!(out = switch_xml_toxml_nolock(var_root, SWITCH_FALSE))) {
+	if (!(out = switch_xml_toxml_nolock(variables, SWITCH_FALSE))) {
 		stream->write_function(stream, "-ERR cannot serialize the result\n");
 		goto fail;
 	}
@@ -595,21 +543,17 @@ switch_status_t ht_api_test(switch_stream_handle_t *stream, const char *args)
 	stream->write_function(stream, "%s\n", out);
 
 	ht_profile_rules_free(rules);
-	switch_xml_free(prof_root);
-	switch_xml_free(var_root);
+	switch_xml_free(root);
 	switch_safe_free(out);
-	switch_safe_free(var_xml);
-	free(buf);
+	free(wrapped);
 
 	return SWITCH_STATUS_SUCCESS;
 
 	 fail:
 	ht_profile_rules_free(rules);
-	switch_xml_free(prof_root);
-	switch_xml_free(var_root);
+	switch_xml_free(root);
 	switch_safe_free(out);
-	switch_safe_free(var_xml);
-	free(buf);
+	free(wrapped);
 
 	return SWITCH_STATUS_FALSE;
 }

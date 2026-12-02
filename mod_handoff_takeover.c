@@ -451,6 +451,11 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_handoff_takeover_shutdown)
 	ht_config_destroy();
 	ht_history_destroy();
 
+	if (ht_globals.mutex) {
+		switch_mutex_destroy(ht_globals.mutex);
+		ht_globals.mutex = NULL;
+	}
+
 	return SWITCH_STATUS_SUCCESS;
 }
 

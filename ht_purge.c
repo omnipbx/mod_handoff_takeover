@@ -282,6 +282,7 @@ static switch_status_t ht_purge_kill_list_ex(const char *const *uuids, int n,
 	switch_cache_db_handle_t *db = NULL;
 	switch_status_t status = SWITCH_STATUS_SUCCESS;
 	char (*list)[HT_UUID_LEN] = NULL;
+	switch_bool_t *was_marked = NULL;
 	int m, i;
 
 	if (!rep) {
@@ -309,6 +310,12 @@ static switch_status_t ht_purge_kill_list_ex(const char *const *uuids, int n,
 	m = ht_purge_collect(uuids, n, list, n);
 	rep->requested = m;
 
+	if (!(was_marked = calloc((size_t) (m > 0 ? m : 1), sizeof(*was_marked)))) {
+		free(list);
+		rep->failed++;
+		return SWITCH_STATUS_MEMERR;
+	}
+
 	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
 		db = NULL;
 	}
@@ -325,6 +332,7 @@ static switch_status_t ht_purge_kill_list_ex(const char *const *uuids, int n,
 			continue;
 		}
 
+		was_marked[i] = SWITCH_TRUE;
 		ht_purge_mark(session);
 		ht_purge_suppress_partner(switch_core_session_get_channel(session), list[i], rep);
 		rep->marked++;
@@ -343,8 +351,19 @@ static switch_status_t ht_purge_kill_list_ex(const char *const *uuids, int n,
 		}
 
 		if (!present) {
-			/* not found on this node: nothing was extinguished */
-			ht_uuid_csv_add(failed, list[i]);
+			/*
+			 * Both legs of a bridge can be in the list: killing the first one
+			 * makes the core kick the second, so by its turn locate() is NULL.
+			 * If it was marked in phase 1, it was extinguished as a side
+			 * effect -- count it as cleaned and remove its local SQL rows.
+			 */
+			if (was_marked[i]) {
+				ht_purge_local_sql(db, list[i], switch_core_get_switchname(), rep);
+				ht_uuid_csv_add(cleaned, list[i]);
+				rep->purged++;
+			} else {
+				ht_uuid_csv_add(failed, list[i]);
+			}
 			continue;
 		}
 
@@ -356,6 +375,7 @@ static switch_status_t ht_purge_kill_list_ex(const char *const *uuids, int n,
 		}
 	}
 
+	free(was_marked);
 	free(list);
 
 	if (db) {
@@ -497,6 +517,7 @@ struct ht_purge_job {
 	char target[64];
 	char source[64];
 	switch_bool_t ack_lists;	/* include uuids_cleaned/uuids_failed in the ack */
+	switch_memory_pool_t *thd_pool;	/* private pool for the thread attributes */
 };
 
 /*
@@ -554,6 +575,11 @@ static void *SWITCH_THREAD_FUNC ht_purge_job_run(switch_thread_t *thread, void *
 	ht_uuid_csv_free(&cleaned);
 	ht_uuid_csv_free(&failed);
 	free(job->csv);
+
+	if (job->thd_pool) {
+		switch_core_destroy_memory_pool(&job->thd_pool);
+	}
+
 	free(job);
 
 	return NULL;
@@ -573,6 +599,7 @@ static void ht_on_sessions_purge(switch_event_t *event)
 	struct ht_purge_job *job;
 	switch_threadattr_t *thd_attr = NULL;
 	switch_thread_t *thread = NULL;
+	switch_memory_pool_t *thd_pool = NULL;
 
 	if (zstr(self) || zstr(src) || strcasecmp(src, self)) {
 		HT_DEBUG("handoff_takeover: sessions_purge ignored: source=%s self=%s\n",
@@ -615,18 +642,28 @@ static void ht_on_sessions_purge(switch_event_t *event)
 	 * kill_list may wait up to HT_PURGE_TIMEOUT_MS per uuid: never block the
 	 * event delivery thread. Run it detached.
 	 */
-	if (ht_globals.pool &&
-		switch_threadattr_create(&thd_attr, ht_globals.pool) == SWITCH_STATUS_SUCCESS &&
+	/*
+	 * Thread attributes are used only at switch_thread_create(); allocate them
+	 * from a private pool so a stream of sessions_purge events does not grow
+	 * ht_globals.pool. The job destroys the pool when the thread ends.
+	 */
+	if (switch_core_new_memory_pool(&thd_pool) == SWITCH_STATUS_SUCCESS &&
+		switch_threadattr_create(&thd_attr, thd_pool) == SWITCH_STATUS_SUCCESS &&
 		thd_attr &&
 		switch_threadattr_detach_set(thd_attr, 1) == SWITCH_STATUS_SUCCESS) {
 		if (switch_thread_create(&thread, thd_attr, ht_purge_job_run, job,
 								 ht_globals.pool) == SWITCH_STATUS_SUCCESS) {
+			job->thd_pool = thd_pool;
 			return;
 		}
 
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "handoff_takeover: sessions_purge: cannot start thread, "
 						  "running inline\n");
+	}
+
+	if (thd_pool) {
+		switch_core_destroy_memory_pool(&thd_pool);
 	}
 
 	ht_purge_job_run(NULL, job);

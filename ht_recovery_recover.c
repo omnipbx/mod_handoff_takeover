@@ -28,8 +28,8 @@
  *
  * Differences from the core:
  *   - the SELECT is scoped by claim columns (spec v2 6.2);
- *   - DELETE removes only rows that were actually resurrected (spec v2 6.3),
- *     failed rows stay claimed for diagnostics/retry;
+ *   - DELETE is NOT done here: the caller deletes only rows whose session is
+ *     verified alive (spec v2 6.3), so failed rows stay claimed for retry;
  *   - the pass is two-phase: the SQL callback only collects uuid/hostname,
  *     and the resurrection runs after the cursor is closed. This allows the
  *     ghost purge (rename + hangup) to wait for the session to disappear
@@ -53,7 +53,6 @@ typedef struct ht_recover_pass {
 	struct {
 		char uuid[HT_UUID_LEN];
 		char hostname[HT_HOSTNAME_LEN];
-		switch_bool_t restored;	/* row was resurrected, so it may be deleted */
 	} rows[HT_MAX_ROWS];
 } ht_recover_pass_t;
 
@@ -266,7 +265,16 @@ static int ht_recover_restore(switch_cache_db_handle_t *db, const char *profile_
 				switch_xml_t callflow, param, x_extension;
 
 				if ((extension = switch_caller_extension_new(session, "recovery", "recovery")) == 0) {
-					abort();
+					/*
+					 * OOM must not abort the whole switch: drop this row and
+					 * leave it claimed for a later retry.
+					 */
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_CRIT,
+									  "handoff_takeover: cannot allocate a recovery extension "
+									  "for %s; row stays claimed\n", uuid);
+					r = 0;
+					switch_core_session_destroy(&session);
+					goto end;
 				}
 
 				if ((callflow = switch_xml_child(xml, "callflow")) &&
@@ -296,12 +304,18 @@ static int ht_recover_restore(switch_cache_db_handle_t *db, const char *profile_
 
 			r = 1;
 		} else {
+			/*
+			 * request_xml() already put the session into session_table: it
+			 * must be destroyed here, otherwise it stays as CS_NEW forever.
+			 */
 			r = 0;
+			switch_core_session_destroy(&session);
 		}
 	} else {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "handoff_takeover: endpoint %s has no recovery function\n", HT_TECHNOLOGY);
 		r = 0;
+		switch_core_session_destroy(&session);
 	}
 
   end:
@@ -392,37 +406,18 @@ int ht_recovery_recover(const char *profile_name, const ht_uuid_filter_t *filter
 		if ((r = ht_recover_restore(db, profile_name, pass->rows[i].uuid,
 									pass->rows[i].hostname)) > 0) {
 			pass->recovered++;
-			pass->rows[i].restored = SWITCH_TRUE;
 		} else {
-			/*
-			 * Failed rows stay claimed for diagnostics/retry, hence they are
-			 * not added to the DELETE list below.
-			 */
+			/* failed rows stay claimed for diagnostics/retry */
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 							  "handoff_takeover: row %s was not resurrected\n", pass->rows[i].uuid);
 		}
 	}
 
 	/*
-	 * Delete only the rows that were actually resurrected (spec v2 6.3).
-	 * The DELETE is scoped by the composite PK (uuid, hostname) plus the
-	 * claim columns, so it cannot touch another node's rows.
+	 * The row is NOT deleted here: the session thread has just been launched
+	 * and may still die before the caller verifies it. ht_recover_profile()
+	 * removes the rows whose session was found alive (spec v2 6.3).
 	 */
-	for (i = 0; i < pass->n; i++) {
-		if (!pass->rows[i].restored) {
-			continue;
-		}
-
-		sql = switch_mprintf("delete from recovery where uuid='%q' and hostname='%q' "
-							 "and profile_name='%q' and takeover=1 and switchs_uuid='%q'",
-							 pass->rows[i].uuid, pass->rows[i].hostname,
-							 profile_name, ht_globals.switchs_uuid);
-		if (sql) {
-			switch_cache_db_execute_sql(db, sql, NULL);
-			switch_safe_free(sql);
-		}
-	}
-
 	result = pass->recovered;
 	free(pass);
 	switch_cache_db_release_db_handle(&db);

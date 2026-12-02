@@ -39,6 +39,43 @@
 #include "ht_config.h"
 #include "ht_sql.h"
 
+/*
+ * last_* fields are read by `status` from another thread. Update them under
+ * ht_globals.mutex. For uuid: NULL keeps the value, "" clears it.
+ */
+static void ht_globals_last_source(const char *source, const char *uuid)
+{
+	if (ht_globals.mutex) {
+		switch_mutex_lock(ht_globals.mutex);
+	}
+
+	if (source) {
+		switch_copy_string(ht_globals.last_source, source, sizeof(ht_globals.last_source));
+	}
+
+	if (uuid) {
+		switch_copy_string(ht_globals.last_uuid, uuid, sizeof(ht_globals.last_uuid));
+	}
+
+	if (ht_globals.mutex) {
+		switch_mutex_unlock(ht_globals.mutex);
+	}
+}
+
+static void ht_globals_last_finished(uint32_t duration_ms)
+{
+	if (ht_globals.mutex) {
+		switch_mutex_lock(ht_globals.mutex);
+	}
+
+	ht_globals.last_duration_ms = duration_ms;
+	ht_globals.last_ts = switch_micro_time_now();
+
+	if (ht_globals.mutex) {
+		switch_mutex_unlock(ht_globals.mutex);
+	}
+}
+
 struct ht_profile_list {
 	int n;
 	char names[HT_MAX_PROFILES][64];
@@ -154,13 +191,8 @@ static switch_status_t ht_takeover_run(const char *source_switchs_uuid, uint32_t
 		return SWITCH_STATUS_FALSE;
 	}
 
-	if (hist_type == HT_HIST_QUOTA) {
-		HT_WRITE(stream, "+OK quota=%u: quota selection is not implemented yet, "
-				 "performing a full takeover\n", quota);
-	}
-
 	ht_counters_takeover_started();
-	switch_copy_string(ht_globals.last_source, source_switchs_uuid, sizeof(ht_globals.last_source));
+	ht_globals_last_source(source_switchs_uuid, "");
 
 	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
 		HT_WRITE(stream, "-ERR cannot open core db\n");
@@ -274,8 +306,7 @@ static switch_status_t ht_takeover_run(const char *source_switchs_uuid, uint32_t
  	ht_history_record(hist_type, source_switchs_uuid, quota, verified);
  }
 
-	ht_globals.last_duration_ms = duration_ms;
-	ht_globals.last_ts = switch_micro_time_now();
+	ht_globals_last_finished(duration_ms);
 
 	ht_fire_event(source_switchs_uuid, my, (claimed > 0) ? claimed : 0,
 				  recovered, verified, duration_ms, ok, &ok_csv, &fail_csv);
@@ -446,7 +477,7 @@ static switch_status_t ht_takeover_selected(const char *source, struct ht_uuid_l
 	}
 
 	ht_counters_takeover_started();
-	switch_copy_string(ht_globals.last_source, source, sizeof(ht_globals.last_source));
+	ht_globals_last_source(source, "");
 
 	ht_sql_params_system(&params, tech, sizeof(tech), rt, sizeof(rt), tgt, sizeof(tgt));
 	ht_sql_quote_into(src, sizeof(src), source);
@@ -532,8 +563,7 @@ static switch_status_t ht_takeover_selected(const char *source, struct ht_uuid_l
 		ht_history_record(hist_type, source, quota, verified);
 	}
 
-	ht_globals.last_duration_ms = duration_ms;
-	ht_globals.last_ts = switch_micro_time_now();
+	ht_globals_last_finished(duration_ms);
 
 	ht_fire_event(source, ht_globals.switchs_uuid, ul->n, recovered, verified,
 				  duration_ms, ok, &ok_csv, &fail_csv);
@@ -637,6 +667,11 @@ switch_status_t ht_takeover_quota(const char *source_switchs_uuid, uint32_t quot
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 						  "handoff_takeover: pairs_limit SQL error: %s\n", errmsg);
 		switch_safe_free(errmsg);
+		switch_safe_free(sql);
+		switch_cache_db_release_db_handle(&db);
+		ht_config_release(cfg);
+		free(ul);
+		return SWITCH_STATUS_FALSE;
 	}
 
 	switch_safe_free(sql);
@@ -793,8 +828,9 @@ switch_status_t ht_takeover_one(const char *uuid, const char *profile,
 
 	/* 3. claim and recover exactly this set */
 	status = ht_takeover_selected(boot.owner, ul, HT_HIST_MANUAL, 0, stream);
+	ht_globals_last_source(NULL, uuid);
 
- done:
+	done:
 	switch_safe_free(sql);
 
 	if (ul) {

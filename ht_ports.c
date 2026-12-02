@@ -199,8 +199,12 @@ static switch_status_t ht_ports_seed(ht_ports_t *hp)
 	for (i = 0; i < snap.n; i++) {
 		const ht_session_snap_t *s = &snap.items[i];
 
-		/* bypass: media does not pass here, the socket is not used */
-		if (s->bypass || zstr(s->local_media_ip)) {
+		/*
+		 * A CF_PROXY_MODE (bypass) session still holds its RTP socket and
+		 * port: uuid_media off does not release them. Skipping it here would
+		 * make the port look free (ht_sessions.c:152-159).
+		 */
+		if (zstr(s->local_media_ip)) {
 			continue;
 		}
 
@@ -445,7 +449,8 @@ void ht_ports_release_unused(ht_ports_t *hp)
 		char key[160];
 		const ht_session_snap_t *s = &snap.items[i];
 
-		if (s->bypass || zstr(s->local_media_ip)) {
+		/* bypass sessions hold their ports too; see ht_ports_seed() */
+		if (zstr(s->local_media_ip)) {
 			continue;
 		}
 

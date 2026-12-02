@@ -53,6 +53,7 @@ typedef struct ht_sessions {
 	ht_session_snap_t *items;
 	int n;
 	int truncated;				/* how many uuids did not fit into cap (0 = all) */
+	switch_bool_t from_pool;	/* items came from switch_core_alloc(pool, ...) */
 } ht_sessions_t;
 
 /*
