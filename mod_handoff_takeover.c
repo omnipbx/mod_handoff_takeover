@@ -97,7 +97,8 @@ switch_bool_t ht_parse_quota(const char *s, uint32_t *out)
 	return SWITCH_TRUE;
 }
 
-switch_status_t ht_event_create(switch_event_t **event, const char *subclass)
+switch_status_t ht_event_create_v(switch_event_t **event, const char *subclass,
+								  const char *schema_version)
 {
 	switch_status_t status;
 
@@ -107,11 +108,17 @@ switch_status_t ht_event_create(switch_event_t **event, const char *subclass)
 
 	status = switch_event_create_subclass(event, SWITCH_EVENT_CUSTOM, subclass);
 	if (status == SWITCH_STATUS_SUCCESS) {
-		switch_event_add_header_string(*event, SWITCH_STACK_BOTTOM,
-									   "schema-version", HT_EVENT_SCHEMA_VERSION);
+		switch_event_add_header_string(*event, SWITCH_STACK_BOTTOM, "schema-version",
+									   zstr(schema_version) ? HT_EVENT_SCHEMA_VERSION
+									   : schema_version);
 	}
 
 	return status;
+}
+
+switch_status_t ht_event_create(switch_event_t **event, const char *subclass)
+{
+	return ht_event_create_v(event, subclass, HT_EVENT_SCHEMA_VERSION);
 }
 
 /*

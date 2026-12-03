@@ -607,10 +607,12 @@ switch_safe_free(stream.data);
 относятся к переносу (`takeover`), а не к `purge`: `purge` пишет только в
 лог и в отчёт команды.
 
-Заголовок `schema-version` (`1`) добавляется автоматически при создании
-любого события (`ht_event_create()` локально, `ht_esl_event_create()` для
-удалённых ESL-событий), поэтому присутствует и в событиях, которых ещё не
-было на момент написания подписчика.
+Заголовок `schema-version` добавляется автоматически при создании любого
+события (`ht_event_create()` локально, `ht_esl_event_create()` для удалённых
+ESL-событий), поэтому присутствует и в событиях, которых ещё не было на
+момент написания подписчика. Локальные события — `1`; чанкуемые сетевые
+`sessions_purge` / `sessions_purge_done` — `2` (batch-id/chunk-index/chunk-total,
+CSV в body).
 
 Подписка (ESL):
 
@@ -699,14 +701,22 @@ recovery-pass; строки возвращаются предыдущему вл
 
 | Заголовок | Смысл |
 |---|---|
+| `schema-version` | версия схемы события (`2` для сетевых событий) |
 | `target` | `switchs_uuid` узла-исполнителя |
 | `source` | `switchs_uuid` узла-источника; должен совпасть с `$${switchs_uuid}` |
-| `uuids` | csv uuid, которые надо погасить |
+| `batch-id` | uuid, общий для всех чанков одной операции |
+| `chunk-index` | номер чанка (с 0) |
+| `chunk-total` | число чанков в батче |
+| body | csv uuid, которые надо погасить (≤ `HT_CHUNK_MAX` = 1024, ≤ ~37 КБ) |
+
+Большой список отправляется чанками через **одно** ESL-соединение; заголовок
+`uuids` (schema 1) по-прежнему принимается как fallback. Пустой чанк (нет uuid,
+но есть batch-заголовки) валиден и получает ack `0/0`.
 
 Обработка:
 
-- `source != $${switchs_uuid}` или `target == self` или пустой `uuids` —
-  событие игнорируется (DEBUG), `session_table` не трогается;
+- `source != $${switchs_uuid}` или `target == self` — событие игнорируется
+  (DEBUG), `session_table` не трогается;
 - иначе — двухфазный purge по списку (сначала пометить все цели и их
   партнёров `suppress_bye`/`process_cdr=false`, потом гасить) в отдельном
   потоке, чтобы не блокировать доставку событий;
@@ -727,20 +737,22 @@ ESL-соединению, на котором пришёл запрос (target 
 
 | Заголовок | Смысл |
 |---|---|
-| `schema-version` | версия схемы события (`1`) |
+| `schema-version` | версия схемы события (`2` для сетевых событий) |
 | `target` | эхо `target` запроса (узел-исполнитель) |
 | `source` | эхо `source` запроса (узел-источник) |
+| `batch-id` | эхо `batch-id` запроса |
+| `chunk-index` | эхо `chunk-index` запроса |
+| `chunk-total` | эхо `chunk-total` запроса |
 | `result` | `ok` — реальный ack от source; `fail connect` — connect не удался; `no response` — соединение было, ack не пришёл за `ack-timeout-ms` |
-| `cleaned` | число реально погашенных на источнике (всегда) |
-| `failed` | число не погашенных: не найдены, ошибка rename или таймаут (всегда) |
-| `uuids_cleaned` | csv uuid погашенных; только при `ack-lists="true"` (по умолчанию) |
-| `uuids_failed` | csv uuid не погашенных; только при `ack-lists="true"` (по умолчанию) |
+| `cleaned` | число погашенных в этом чанке (всегда) |
+| `failed` | число не погашенных в этом чанке: не найдены, ошибка rename или таймаут (всегда) |
+| body | при `ack-lists="true"`: `cleaned:<csv>\nfailed:<csv>`; при `false` body отсутствует |
 
-При `ack-lists="true"` один ack несёт до 1024 uuid суммарно по обоим спискам
-(≈37 КБ), это укладывается в лимит пакета ESL-клиента (64 КБ); списки хранятся
-в куче и освобождаются после обработки. При `ack-lists="false"` (§6.3) списки
-не передаются — остаются только числовые `cleaned`/`failed`, и ack остаётся
-маленьким; target берёт счётчики из этих заголовков.
+Один ack отчитывается за один чанк (≤1024 uuid запроса), поэтому списки в body
+суммарно ≤37 КБ, это укладывается в лимит пакета ESL-клиента (64 КБ); списки
+хранятся в куче и освобождаются после обработки. При `ack-lists="false"`
+(§6.3) списки не передаются — остаются только числовые `cleaned`/`failed`, и
+ack остаётся маленьким; target берёт счётчики из этих заголовков.
 
 Target ждёт ack до `ack-timeout-ms` (дедлайн, а не пауза: при приходе ack
 ожидание завершается сразу, happy path — один RTT ≈20 мс). `timeout-ms`
@@ -749,18 +761,20 @@ connect**; при установленном соединении отсутст
 считается невыполненным (§6.3).
 
 **Реальный и синтетический ack.** Штатный `sessions_purge_done` формирует
-source (`result=ok`). Если source недоступен, ack физически прийти не может —
-target публикует **синтетический** ack с `cleaned=0`, `failed=requested`,
-`uuids_failed` = весь запрос и `result`:
+source по каждому чанку (`result=ok`); target ретранслирует один локальный ack
+на каждый чанк с тем же `batch-id`, а потребитель суммирует счётчики по
+`batch-id`. Если ack на чанк `i` не пришёл, чанки `i..N-1` получают
+**синтетический** ack (`cleaned=0`, `failed=<размер чанка>`), соединение
+закрывается; при провале connect — `fail connect` для всех чанков:
 
 | `result` | Когда |
 |---|---|
-| `ok` | source ответил своим `sessions_purge_done` |
+| `ok` | source ответил своим `sessions_purge_done` на этот чанк |
 | `fail connect` | connect не удался после `retry` попыток (или пуст `source_local_ip`) |
-| `no response` | соединение установлено, но ack не пришёл за `ack-timeout-ms` |
+| `no response` | соединение установлено, но ack на чанк не пришёл за `ack-timeout-ms` |
 
-Дополнительно в обоих неуспешных случаях фаерится
-`handoff_takeover::source_unreachable` (§5.5.8).
+Дополнительно в обоих неуспешных случаях фаерится один
+`handoff_takeover::source_unreachable` на батч (§5.5.8).
 
 ---
 
@@ -776,26 +790,33 @@ target публикует **синтетический** ack с `cleaned=0`, `fa
 | `schema-version` (строка) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `result` (строка) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` |
 | `reason` (строка) | — | — | ✓ | — | — | ✓ |
-| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — | — |
-| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — | — |
+| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — |
+| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — |
 | `claimed` (число) | ✓ | — | — | — | — | — |
 | `recovered` (число) | ✓ | — | — | — | — | — |
 | `verified` (число) | ✓ | ✓ | — | — | — | — |
 | `failed` (число) | ✓ | ✓ | — | — | ✓ | — |
 | `cleaned` (число) | — | — | — | — | ✓ | — |
-| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — | — |
-| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — | — |
+| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — |
+| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — |
 | `duration-ms` (число) | ✓ | — | — | — | — | — |
-| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ | — |
-| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ | — |
+| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
+| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
+| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ |
+| `chunk-index` (число) | — | — | — | ✓ | ✓ | — |
+| `chunk-total` (число) | — | — | — | ✓ | ✓ | — |
 | `host` (строка) | — | — | — | — | — | ✓ |
 | `requested` (число) | — | — | — | — | — | ✓ |
 | `event` (строка) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) |
 
 ¹ только при `ack-lists="true"` (по умолчанию, §6.3). При `false` списки не
 передаются, остаются числовые `cleaned`/`failed`.
+
+⁴ в schema 2 списки `uuids` (запрос) и `uuids_cleaned`/`uuids_failed` (ack)
+передаются в **body** события (`switch_event_add_body` / `esl_event_add_body`);
+заголовочная форма остаётся как fallback для schema 1.
 
 Типы:
 - ² `uuid` — один uuid (узла/сессии);
@@ -819,15 +840,17 @@ target публикует **синтетический** ack с `cleaned=0`, `fa
 | Событие | Списки | Лимит |
 |---|---|---|
 | `takeover_done` / `takeover_failed` | `uuids`, `failed-uuids` | нет явного cap; ограничено `HT_MAX_ROWS`=4096 на профиль × `HT_MAX_PROFILES`=64 |
-| `sessions_purge` | `uuids` | `HT_PURGE_MAX_UUIDS` = 1024 (входящий) |
-| `sessions_purge_done` | `uuids_cleaned`, `uuids_failed` | `HT_UUID_CSV_MAX_UUIDS` = 1024 (суммарно по обоим) |
+| `sessions_purge` (один чанк) | `uuids` (body) | `HT_CHUNK_MAX` = `HT_PURGE_MAX_UUIDS` = 1024 |
+| `sessions_purge_done` (один чанк) | `uuids_cleaned`, `uuids_failed` (body) | ≤ `HT_UUID_CSV_MAX_UUIDS` = 1024 (суммарно по обоим) |
+| весь батч | `batch-id` / `chunk-total` | ≤ `HT_MAX_CHUNKS` = ceil(4096/1024) = 4 |
+| локальный `purge all` (list-форма) | — | `HT_SESSION_PORTS_MAX` = 4096 |
 
 Где формируются: `takeover_done`/`takeover_failed` —
 [`ht_fire_event()`](ht_claim.c:87); `recovery_aborted` —
-[`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` —
-[`ht_esl_purge_once()`](ht_esl.c:317); `sessions_purge_done` —
-[`ht_fire_purge_done()`](ht_recover.c:942) и [`ht_purge_fire_done()`](ht_purge.c:505);
-`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:977).
+[`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` (чанки) —
+[`ht_esl_sessions_purge_batch()`](ht_esl.c:691); `sessions_purge_done` —
+[`ht_fire_purge_done()`](ht_recover.c:1171) и [`ht_purge_fire_done()`](ht_purge.c:528);
+`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221).
 
 #### 5.5.8. `handoff_takeover::source_unreachable`
 
@@ -844,8 +867,13 @@ target публикует **синтетический** ack с `cleaned=0`, `fa
 | `host` | `host:port` источника (`:0` при `no source_local_ip`) |
 | `reason` | текст ошибки (`Connection timed out`, `no source_local_ip`, `no sessions_purge_done ack within N ms` и т.п.) |
 | `requested` | сколько uuid просили погасить |
+| `batch-id` | батч, по которому не пришёл ack |
 | `event` | `handoff_takeover::sessions_purge` — какой запрос не подтверждён |
 | `result` | `fail connect` или `no response` |
+
+Фаерится **один раз на батч** (не на чанк): таймаут на чанке `i` всё равно
+завершает остальные чанки синтетически, но сигнал «источник недоступен»
+остаётся один.
 
 Подписка: `event plain CUSTOM handoff_takeover::source_unreachable`.
 
@@ -1004,27 +1032,33 @@ Host не задаётся: берётся из `recovery.source_local_ip`. По
 
 #### 6.3.1. Событие `handoff_takeover::sessions_purge`
 
-Событие формирует ESL-коннектор target (`ht_esl_sessions_purge()` в
+Событие формирует ESL-коннектор target (`ht_esl_sessions_purge_batch()` в
 `ht_esl.c`): `esl_event_create_subclass(ESL_EVENT_CUSTOM,
-"handoff_takeover::sessions_purge")` + `esl_sendevent()`. Источник принимает
-его через `switch_event_bind_removable()` (класс `SWITCH_EVENT_CUSTOM`,
-подкласс `handoff_takeover::sessions_purge`), обработчик —
-`ht_on_sessions_purge()` в `ht_purge.c`; подписка живёт от `load` до `unload`.
-Перед отправкой target подписывается на `sessions_purge_done` и ждёт ack на
-том же соединении (§5.5.6).
+"handoff_takeover::sessions_purge")` + `esl_sendevent()`. Большой список
+отправляется чанками по `HT_CHUNK_MAX` (1024) через одно соединение;
+заголовок `uuids` (schema 1) по-прежнему принимается как fallback. Источник
+принимает событие через `switch_event_bind_removable()` (класс
+`SWITCH_EVENT_CUSTOM`, подкласс `handoff_takeover::sessions_purge`),
+обработчик — `ht_on_sessions_purge()` в `ht_purge.c`; подписка живёт от `load`
+до `unload`. Перед отправкой target подписывается на `sessions_purge_done` и
+ждёт ack каждого чанка на том же соединении (§5.5.6).
 
 | Заголовок | Обязателен | Смысл |
 |---|---|---|
+| `schema-version` | да | `2` для сетевых событий |
 | `target` | да | `$${switchs_uuid}` узла-исполнителя; `target == self` → событие игнорируется |
 | `source` | да | `$${switchs_uuid}` узла-источника; должен совпасть с локальным, иначе событие игнорируется (DEBUG) |
-| `uuids` | да | csv uuid сессий, которые надо погасить; пустой → событие игнорируется |
+| `batch-id` | да | uuid, общий для всех чанков одной операции |
+| `chunk-index` | да | номер чанка (с 0) |
+| `chunk-total` | да | число чанков в батче |
+| body | да | csv uuid сессий к гашению (≤1024); пустой body при наличии batch-заголовков — валидный пустой чанк |
 
 Обработка: двухфазный purge по списку в отдельном detached-потоке
 (сначала пометить все цели и их партнёров `suppress_bye`/`process_cdr=false`,
 затем погасить), чтобы не блокировать доставку событий. Итог пишется в лог:
-NOTICE `sessions_purge from <target>: requested=… purged=… result=Ok` или
-WARNING при таймауте/ошибке. Затем источник публикует `sessions_purge_done`
-(`uuids_cleaned`/`uuids_failed`) — по тому же соединению и локально.
+NOTICE `sessions_purge from <target>: batch=<id> chunk=<i>/<N> requested=… purged=… result=Ok`
+или WARNING при таймауте/ошибке. Затем источник публикует `sessions_purge_done`
+(body `cleaned:<csv>\nfailed:<csv>`) — по тому же соединению и локально.
 
 Подписка для внешнего наблюдателя (ESL):
 

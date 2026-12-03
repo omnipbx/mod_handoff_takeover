@@ -461,13 +461,6 @@ static switch_status_t ht_takeover_selected(const char *source, struct ht_uuid_l
 		ids[i] = ul->uuids[i];
 	}
 
-	if (!(list = ht_sql_in_list((const char *const *) ids, ul->n, &st))) {
-		HT_WRITE(stream, "-ERR uuid list: %s\n", ht_sql_status_name(st));
-		free(ids);
-		ht_config_release(cfg);
-		return SWITCH_STATUS_FALSE;
-	}
-
 	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
 		HT_WRITE(stream, "-ERR cannot open core db\n");
 		switch_safe_free(list);
@@ -482,26 +475,51 @@ static switch_status_t ht_takeover_selected(const char *source, struct ht_uuid_l
 	ht_sql_params_system(&params, tech, sizeof(tech), rt, sizeof(rt), tgt, sizeof(tgt));
 	ht_sql_quote_into(src, sizeof(src), source);
 	params.source = src;
-	params.list = list;
 
-	sql = ht_sql_update(cfg, &params, &st);
+	/*
+	 * A quota/single batch can exceed one IN (...) list (HT_SQL_MAX_IN_UUIDS
+	 * == HT_CHUNK_MAX): claim it in chunks. The UPDATE is self-guarding, so
+	 * every chunk claims only rows still owned by `source`.
+	 */
+	{
+		int offset;
 
-	if (!sql) {
-		HT_WRITE(stream, "-ERR update: %s\n", ht_sql_status_name(st));
-		status = SWITCH_STATUS_FALSE;
-		goto done;
+		for (offset = 0; offset < ul->n; offset += HT_SQL_MAX_IN_UUIDS) {
+			int chunk_n = ul->n - offset;
+
+			if (chunk_n > HT_SQL_MAX_IN_UUIDS) {
+				chunk_n = HT_SQL_MAX_IN_UUIDS;
+			}
+
+			if (!(list = ht_sql_in_list((const char *const *) (ids + offset), chunk_n, &st))) {
+				HT_WRITE(stream, "-ERR uuid list: %s\n", ht_sql_status_name(st));
+				status = SWITCH_STATUS_FALSE;
+				goto done;
+			}
+
+			params.list = list;
+			sql = ht_sql_update(cfg, &params, &st);
+
+			if (!sql) {
+				HT_WRITE(stream, "-ERR update: %s\n", ht_sql_status_name(st));
+				status = SWITCH_STATUS_FALSE;
+				goto done;
+			}
+
+			if (switch_cache_db_execute_sql(db, sql, &errmsg) != SWITCH_STATUS_SUCCESS) {
+				HT_WRITE(stream, "-ERR claim failed: %s\n", switch_str_nil(errmsg));
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+								  "handoff_takeover: claim failed: %s\n", switch_str_nil(errmsg));
+				switch_safe_free(errmsg);
+				status = SWITCH_STATUS_FALSE;
+				goto done;
+			}
+
+			switch_safe_free(sql);
+			switch_safe_free(list);
+		}
 	}
 
-	if (switch_cache_db_execute_sql(db, sql, &errmsg) != SWITCH_STATUS_SUCCESS) {
-		HT_WRITE(stream, "-ERR claim failed: %s\n", switch_str_nil(errmsg));
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-						  "handoff_takeover: claim failed: %s\n", switch_str_nil(errmsg));
-		switch_safe_free(errmsg);
-		status = SWITCH_STATUS_FALSE;
-		goto done;
-	}
-
-	switch_safe_free(sql);
 	claimed_ok = SWITCH_TRUE;
 
 	HT_WRITE(stream, "+OK claimed %d recovery row(s) from %s\n", ul->n, source);

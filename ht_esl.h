@@ -17,7 +17,8 @@
  * This layer is deliberately tiny and knows nothing about takeover/purge:
  *   - ht_esl_api()   -- run an API command synchronously ("api <cmd>");
  *   - ht_esl_event() -- fire a CUSTOM event in the remote process;
- *   - ht_esl_sessions_purge() -- the handoff_takeover::sessions_purge event.
+ *   - ht_esl_sessions_purge_batch() -- the chunked
+ *     handoff_takeover::sessions_purge event over one connection.
  *
  * Connection policy (agreed):
  *   user=""  -> NULL (stock mod_event_socket authenticates by password only);
@@ -95,18 +96,45 @@ switch_status_t ht_esl_event(const char *host, const ht_esl_cfg_t *cfg,
 							 const char *body, ht_esl_result_t *res);
 
 /*
- * Send handoff_takeover::sessions_purge with target/source/uuids headers and
- * wait for handoff_takeover::sessions_purge_done on the SAME connection.
- *
- * The ack carries target/source (echoed by the source) plus uuids_cleaned and
- * uuids_failed; the counters purged/failed and both lists are copied into
- * `res`. The request is repeated `cfg->retry` times on a delivery/ack failure
- * with `cfg->retry_interval_ms` between attempts.
- *
- * Returns SWITCH_STATUS_SUCCESS only when the matching ack was received.
+ * One chunk of a sessions_purge batch (spec v2 11.2.1). `result` is
+ * "ok" for a real ack, or "no response" / "fail connect" for a synthetic
+ * completion of a chunk that was never acked. `batch_id` is the shared
+ * id of the whole batch (the same value as the outgoing chunk-uuid), so
+ * the caller can publish a matching sessions_purge_done per chunk.
  */
-switch_status_t ht_esl_sessions_purge(const char *host, const ht_esl_cfg_t *cfg,
-									  const char *source, const char *target,
-									  const char *uuids, ht_esl_result_t *res);
+typedef struct ht_esl_chunk_result {
+	const char *batch_id;		/* shared batch id (never NULL once sent) */
+	int chunk_index;
+	int chunk_total;
+	int requested;				/* uuids in this chunk (0 for an empty batch) */
+	int cleaned;
+	int failed;
+	const char *uuids_cleaned;	/* CSV or NULL (ack-lists=false / synthetic) */
+	const char *uuids_failed;	/* CSV or NULL */
+	const char *result;			/* "ok" / "no response" / "fail connect" */
+} ht_esl_chunk_result_t;
+
+typedef void (*ht_esl_chunk_cb_t)(void *ctx, const ht_esl_chunk_result_t *chunk);
+
+/*
+ * Send handoff_takeover::sessions_purge in chunks over ONE connection:
+ *   - one batch-id shared by all chunks;
+ *   - at most HT_CHUNK_MAX uuids per event, CSV in the event body;
+ *   - schema-version="2", headers batch-id/chunk-index/chunk-total;
+ *   - wait for sessions_purge_done matching (batch-id, chunk-index);
+ *   - on an ack timeout at chunk i, chunks i..N-1 are completed with
+ *     result="no response" and the connection is closed; a connect failure
+ *     completes every chunk with "fail connect".
+ *
+ * `cb` is invoked once per chunk, in order, including synthetic completions.
+ * `n == 0` still produces one empty chunk (1/1) so the operation is visible.
+ * Returns SWITCH_STATUS_SUCCESS only when every chunk got a real "ok" ack.
+ */
+switch_status_t ht_esl_sessions_purge_batch(const char *host, const ht_esl_cfg_t *cfg,
+											const char *source, const char *target,
+											const char *const *uuids, int n,
+											ht_esl_chunk_cb_t cb, void *cb_ctx,
+											int *out_cleaned, int *out_failed,
+											int *out_chunks);
 
 #endif /* _HT_ESL_H_ */

@@ -615,10 +615,11 @@ events are **informational only** — they claim or kill nothing; subscribing to
 them does not affect migration. The events relate to takeover, not to `purge`:
 `purge` only writes to the log and the command report.
 
-The `schema-version` header (`1`) is added automatically when any event is
-created (`ht_event_create()` locally, `ht_esl_event_create()` for remote ESL
-events), so it is present even in events that did not exist when a consumer
-was written.
+The `schema-version` header is added automatically when any event is created
+(`ht_event_create()` locally, `ht_esl_event_create()` for remote ESL events),
+so it is present even in events that did not exist when a consumer was written.
+Local events use `1`; the chunked network events `sessions_purge` /
+`sessions_purge_done` use `2` (batch-id/chunk-index/chunk-total, CSV in body).
 
 Subscription (ESL):
 
@@ -708,14 +709,22 @@ recovery row for all nodes.
 
 | Header | Meaning |
 |---|---|
+| `schema-version` | event schema version (`2` for network events) |
 | `target` | `switchs_uuid` of the executor node |
 | `source` | `switchs_uuid` of the source node; must match `$${switchs_uuid}` |
-| `uuids` | csv of uuids to kill |
+| `batch-id` | uuid shared by all chunks of one operation |
+| `chunk-index` | 0-based index of this chunk |
+| `chunk-total` | number of chunks in the batch |
+| body | csv of uuids to kill (≤ `HT_CHUNK_MAX` = 1024, ≤ ~37 KiB) |
+
+A large list is sent in chunks over **one** ESL connection; the schema-1
+`uuids` header is still accepted as a fallback. An empty chunk (no uuids but
+with batch headers) is valid and gets a `0/0` ack.
 
 Processing:
 
-- `source != $${switchs_uuid}`, or `target == self`, or empty `uuids` — the
-  event is ignored (DEBUG), `session_table` is not touched;
+- `source != $${switchs_uuid}` or `target == self` — the event is ignored
+  (DEBUG), `session_table` is not touched;
 - otherwise — a two-phase purge over the list (first mark all targets and
   their partners `suppress_bye`/`process_cdr=false`, then kill) in a separate
   thread, so that event delivery is not blocked;
@@ -737,17 +746,19 @@ which node reports.
 
 | Header | Meaning |
 |---|---|
-| `schema-version` | event schema version (`1`) |
+| `schema-version` | event schema version (`2` for network events) |
 | `target` | echo of the request `target` (executor node) |
 | `source` | echo of the request `source` (source node) |
+| `batch-id` | echo of the request `batch-id` |
+| `chunk-index` | echo of the request `chunk-index` |
+| `chunk-total` | echo of the request `chunk-total` |
 | `result` | `ok` — a real ack from the source; `fail connect` — connect failed; `no response` — connected but no ack within `ack-timeout-ms` |
-| `cleaned` | number actually purged on the source (always) |
-| `failed` | number not purged: absent, rename error or timeout (always) |
-| `uuids_cleaned` | csv of uuids purged; only with `ack-lists="true"` (default) |
-| `uuids_failed` | csv of uuids not purged; only with `ack-lists="true"` (default) |
+| `cleaned` | number purged in this chunk (always) |
+| `failed` | number not purged in this chunk: absent, rename error or timeout (always) |
+| body | with `ack-lists="true"`: `cleaned:<csv>\nfailed:<csv>`; omitted with `false` |
 
-With `ack-lists="true"` one ack carries up to 1024 uuids across both lists
-(~37 KiB), which fits the ESL client packet limit (64 KiB); the lists are
+One ack reports one chunk (≤1024 request uuids), so the body lists stay under
+~37 KiB, which fits the ESL client packet limit (64 KiB); the lists are
 heap-allocated and released after use. With `ack-lists="false"` (§6.3) the
 lists are omitted — only the numeric `cleaned`/`failed` counters remain, so the
 ack stays small; the target takes the counters from these headers.
@@ -759,18 +770,20 @@ only**; once connected, a missing ack is not retried — the purge is treated as
 not performed (§6.3).
 
 **Real vs synthetic ack.** The normal `sessions_purge_done` is produced by the
-source (`result=ok`). When the source is unreachable no ack can arrive, so the
-target publishes a **synthetic** ack with `cleaned=0`, `failed=requested`,
-`uuids_failed` equal to the whole request and `result`:
+source per chunk (`result=ok`); the target re-fires one local ack per chunk with
+the same `batch-id`, and a consumer sums the counters by `batch-id`. If the ack
+for chunk `i` is missing, chunks `i..N-1` get a **synthetic** ack
+(`cleaned=0`, `failed=<chunk size>`) and the connection is closed; a connect
+failure makes every chunk `fail connect`:
 
 | `result` | When |
 |---|---|
-| `ok` | the source answered with its own `sessions_purge_done` |
+| `ok` | the source answered this chunk with its own `sessions_purge_done` |
 | `fail connect` | connect failed after `retry` attempts (or `source_local_ip` is empty) |
-| `no response` | connected, but no ack within `ack-timeout-ms` |
+| `no response` | connected, but no ack for the chunk within `ack-timeout-ms` |
 
-In both failure cases the target also fires `handoff_takeover::source_unreachable`
-(§5.5.8).
+In both failure cases the target also fires one
+`handoff_takeover::source_unreachable` per batch (§5.5.8).
 
 ---
 
@@ -786,26 +799,33 @@ A map for installers and ESL consumers: which header each
 | `schema-version` (string) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `result` (string) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` |
 | `reason` (string) | — | — | ✓ | — | — | ✓ |
-| `target` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source` (uuid ³) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source-switchs-uuid` (uuid ³) | ✓ | — | — | — | — | — |
-| `switchs-uuid` (uuid ³) | — | — | ✓ | — | — | — |
+| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — |
+| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — |
 | `claimed` (number) | ✓ | — | — | — | — | — |
 | `recovered` (number) | ✓ | — | — | — | — | — |
 | `verified` (number) | ✓ | ✓ | — | — | — | — |
 | `failed` (number) | ✓ | ✓ | — | — | ✓ | — |
 | `cleaned` (number) | — | — | — | — | ✓ | — |
-| `uuids` (uuids ²) | ✓ | ✓ | — | ✓ | — | — |
-| `failed-uuids` (uuids ²) | ✓ | ✓ | — | — | — | — |
+| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — |
+| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — |
 | `duration-ms` (number) | ✓ | — | — | — | — | — |
-| `uuids_cleaned` (uuids ²) | — | — | — | — | ✓ ¹ | — |
-| `uuids_failed` (uuids ²) | — | — | — | — | ✓ ¹ | — |
+| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
+| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
+| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ |
+| `chunk-index` (number) | — | — | — | ✓ | ✓ | — |
+| `chunk-total` (number) | — | — | — | ✓ | ✓ | — |
 | `host` (string) | — | — | — | — | — | ✓ |
 | `requested` (number) | — | — | — | — | — | ✓ |
 | `event` (string) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) |
 
 ¹ only with `ack-lists="true"` (default, §6.3). With `false` the lists are
 omitted and only the numeric `cleaned`/`failed` counters remain.
+
+⁴ in schema 2 the `uuids` (request) and `uuids_cleaned`/`uuids_failed` (ack)
+lists travel in the event **body** (`switch_event_add_body` / `esl_event_add_body`);
+the header form is kept as a schema-1 fallback.
 
 Types:
 - ² `uuid` — a single uuid (node/session);
@@ -829,15 +849,17 @@ List size limits:
 | Event | Lists | Limit |
 |---|---|---|
 | `takeover_done` / `takeover_failed` | `uuids`, `failed-uuids` | no explicit cap; bounded by `HT_MAX_ROWS`=4096 per profile × `HT_MAX_PROFILES`=64 |
-| `sessions_purge` | `uuids` | `HT_PURGE_MAX_UUIDS` = 1024 (incoming) |
-| `sessions_purge_done` | `uuids_cleaned`, `uuids_failed` | `HT_UUID_CSV_MAX_UUIDS` = 1024 (both lists combined) |
+| `sessions_purge` (one chunk) | `uuids` (body) | `HT_CHUNK_MAX` = `HT_PURGE_MAX_UUIDS` = 1024 |
+| `sessions_purge_done` (one chunk) | `uuids_cleaned`, `uuids_failed` (body) | ≤ `HT_UUID_CSV_MAX_UUIDS` = 1024 (both lists combined) |
+| whole batch | `batch-id` / `chunk-total` | ≤ `HT_MAX_CHUNKS` = ceil(4096/1024) = 4 |
+| local `purge all` (list form) | — | `HT_SESSION_PORTS_MAX` = 4096 |
 
 Where they are produced: `takeover_done`/`takeover_failed` —
 [`ht_fire_event()`](ht_claim.c:87); `recovery_aborted` —
-[`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` —
-[`ht_esl_purge_once()`](ht_esl.c:317); `sessions_purge_done` —
-[`ht_fire_purge_done()`](ht_recover.c:942) and [`ht_purge_fire_done()`](ht_purge.c:505);
-`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:977).
+[`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` (chunks) —
+[`ht_esl_sessions_purge_batch()`](ht_esl.c:691); `sessions_purge_done` —
+[`ht_fire_purge_done()`](ht_recover.c:1171) and [`ht_purge_fire_done()`](ht_purge.c:528);
+`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221).
 
 #### 5.5.8. `handoff_takeover::source_unreachable`
 
@@ -854,8 +876,13 @@ Fired by the target when `sessions_purge` was not confirmed: connect failed
 | `host` | source `host:port` (`:0` when `no source_local_ip`) |
 | `reason` | error text (`Connection timed out`, `no source_local_ip`, `no sessions_purge_done ack within N ms`, etc.) |
 | `requested` | how many uuids were asked to purge |
+| `batch-id` | batch whose ack was not received |
 | `event` | `handoff_takeover::sessions_purge` — which request was not confirmed |
 | `result` | `fail connect` or `no response` |
+
+It is fired **once per batch** (not per chunk): a timeout on chunk `i` still
+completes the remaining chunks synthetically, but the "source unreachable"
+signal stays single.
 
 Subscription: `event plain CUSTOM handoff_takeover::source_unreachable`.
 
@@ -1017,26 +1044,33 @@ performed), the source purge is skipped with a WARNING.
 #### 6.3.1. `handoff_takeover::sessions_purge` event
 
 The event is produced by the target's ESL connector
-(`ht_esl_sessions_purge()` in `ht_esl.c`):
+(`ht_esl_sessions_purge_batch()` in `ht_esl.c`):
 `esl_event_create_subclass(ESL_EVENT_CUSTOM, "handoff_takeover::sessions_purge")`
-+ `esl_sendevent()`. The source receives it via `switch_event_bind_removable()`
++ `esl_sendevent()`. A large list is sent in `HT_CHUNK_MAX` (1024) sized chunks
+over one connection; the schema-1 `uuids` header is still accepted as a
+fallback. The source receives it via `switch_event_bind_removable()`
 (class `SWITCH_EVENT_CUSTOM`, subclass `handoff_takeover::sessions_purge`); the
 handler is `ht_on_sessions_purge()` in `ht_purge.c`; the subscription lives
 from `load` to `unload`. Before sending, the target subscribes to
-`sessions_purge_done` and waits for the ack on the same connection (§5.5.6).
+`sessions_purge_done` and waits for the ack of each chunk on the same
+connection (§5.5.6).
 
 | Header | Mandatory | Meaning |
 |---|---|---|
+| `schema-version` | yes | `2` for network events |
 | `target` | yes | `$${switchs_uuid}` of the executor node; `target == self` → the event is ignored |
 | `source` | yes | `$${switchs_uuid}` of the source node; must match the local one, otherwise the event is ignored (DEBUG) |
-| `uuids` | yes | csv of session uuids to purge; empty → the event is ignored |
+| `batch-id` | yes | uuid shared by all chunks of one operation |
+| `chunk-index` | yes | 0-based chunk index |
+| `chunk-total` | yes | number of chunks in the batch |
+| body | yes | csv of session uuids to purge (≤1024); empty body with batch headers is a valid empty chunk |
 
 Processing: a two-phase purge over the list in a separate detached thread
 (first mark all targets and their partners `suppress_bye`/`process_cdr=false`,
 then kill), so that event delivery is not blocked. The result is logged:
-NOTICE `sessions_purge from <target>: requested=… purged=… result=Ok`, or
-WARNING on timeout/error. The source then fires `sessions_purge_done`
-(`uuids_cleaned`/`uuids_failed`) — over the same connection and locally.
+NOTICE `sessions_purge from <target>: batch=<id> chunk=<i>/<N> requested=… purged=… result=Ok`,
+or WARNING on timeout/error. The source then fires `sessions_purge_done`
+(body `cleaned:<csv>\nfailed:<csv>`) — over the same connection and locally.
 
 Subscription for an external observer (ESL):
 

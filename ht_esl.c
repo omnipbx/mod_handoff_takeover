@@ -172,14 +172,16 @@ static esl_status_t ht_esl_send_event(esl_handle_t *handle, esl_event_t *event,
  * Create a remote CUSTOM event with the mandatory schema-version header,
  * mirroring ht_event_create() on the local side (spec v2 11.2).
  */
-static esl_status_t ht_esl_event_create(esl_event_t **event, const char *subclass)
+static esl_status_t ht_esl_event_create(esl_event_t **event, const char *subclass,
+										const char *schema_version)
 {
 	esl_status_t status;
 
 	status = esl_event_create_subclass(event, ESL_EVENT_CUSTOM, subclass);
 	if (status == ESL_SUCCESS) {
-		esl_event_add_header_string(*event, ESL_STACK_BOTTOM,
-									"schema-version", HT_EVENT_SCHEMA_VERSION);
+		esl_event_add_header_string(*event, ESL_STACK_BOTTOM, "schema-version",
+									zstr(schema_version) ? HT_EVENT_SCHEMA_VERSION
+									: schema_version);
 	}
 
 	return status;
@@ -207,7 +209,7 @@ switch_status_t ht_esl_event(const char *host, const ht_esl_cfg_t *cfg,
 		return SWITCH_STATUS_FALSE;
 	}
 
-	if (ht_esl_event_create(&event, subclass) != ESL_SUCCESS) {
+	if (ht_esl_event_create(&event, subclass, HT_EVENT_SCHEMA_VERSION) != ESL_SUCCESS) {
 		ht_esl_fail(res, "%s", "cannot create event");
 		esl_disconnect(&handle);
 		return SWITCH_STATUS_FALSE;
@@ -304,6 +306,60 @@ static char *ht_esl_plain_header(const char *body, const char *name)
 	return NULL;
 }
 
+/*
+	* Extract one "name:value" line from an event body. libesl decodes the plain
+	* event body into handle.last_ievent, so the value is already URL-decoded.
+	* Used for the schema-2 CSV payloads (uuids, cleaned, failed).
+	*/
+static char *ht_esl_body_value(const char *body, const char *name)
+{
+	size_t nlen;
+	const char *p;
+
+	if (zstr(body) || zstr(name)) {
+		return NULL;
+	}
+
+	nlen = strlen(name);
+
+	for (p = body; p && *p;) {
+		const char *eol = strchr(p, '\n');
+		size_t linelen = eol ? (size_t) (eol - p) : strlen(p);
+
+		if (linelen > nlen && !strncasecmp(p, name, nlen) && p[nlen] == ':') {
+			const char *v = p + nlen + 1;
+			size_t vlen = linelen - nlen - 1;
+			char *out;
+
+			while (vlen && (*v == ' ' || *v == '\t')) {
+				v++;
+				vlen--;
+			}
+
+			while (vlen && (v[vlen - 1] == '\r' || v[vlen - 1] == '\n')) {
+				vlen--;
+			}
+
+			if (!(out = malloc(vlen + 1))) {
+				return NULL;
+			}
+
+			memcpy(out, v, vlen);
+			out[vlen] = '\0';
+
+			return out;
+		}
+
+		if (!eol) {
+			break;
+		}
+
+		p = eol + 1;
+	}
+
+	return NULL;
+}
+
 /* Number of comma-separated items; 0 for an empty/NULL list. */
 static int ht_esl_count_csv(const char *csv)
 {
@@ -322,84 +378,40 @@ static int ht_esl_count_csv(const char *csv)
 	return n + 1;
 }
 
-/*
- * One attempt: connect, subscribe to the ack, send sessions_purge, wait for
- * sessions_purge_done on the same connection until the deadline.
- */
-static switch_status_t ht_esl_purge_once(const char *host, const ht_esl_cfg_t *cfg,
-										 const char *source, const char *target,
-										 const char *uuids, ht_esl_result_t *res)
+/* ------------------------------------------------------------------ */
+/* Chunked sessions_purge (schema 2)                                  */
+/* ------------------------------------------------------------------ */
+
+static switch_status_t ht_esl_subscribe_ack(esl_handle_t *handle, int ack_ms,
+											ht_esl_result_t *res)
 {
-	esl_handle_t handle;
-	esl_event_t *event = NULL;
-	const char *headers[8];
-	int n = 0;
-	int ack_ms = ht_esl_ack_ms(cfg);
-	switch_time_t started;
-	switch_time_t deadline;
+	if (esl_send_recv_timed(handle, "event plain CUSTOM " HT_EVENT_SESSIONS_PURGE_DONE,
+							(uint32_t) ack_ms) != ESL_SUCCESS) {
+		ht_esl_fail(res, "ack subscribe failed: %s", handle->err);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (strncmp(switch_str_nil(handle->last_sr_reply), "+OK", 3)) {
+		ht_esl_fail(res, "ack subscribe rejected: %s", handle->last_sr_reply);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+/*
+	* Wait for sessions_purge_done matching (batch-id, chunk-index). Lists come
+	* from the schema-2 body ("cleaned:<csv>" / "failed:<csv>") with a fallback to
+	* the schema-1 headers. target/source are still checked.
+	*/
+static switch_status_t ht_esl_wait_ack(esl_handle_t *handle, const char *target,
+									   const char *source, const char *batch_id,
+									   int chunk_index, int ack_ms, ht_esl_result_t *res)
+{
+	switch_time_t started = switch_micro_time_now();
+	switch_time_t deadline = started + (switch_time_t) ack_ms * 1000;
 	switch_status_t status = SWITCH_STATUS_FALSE;
 	int matched = 0;
-
-	if (ht_esl_open(&handle, host, cfg, res) != SWITCH_STATUS_SUCCESS) {
-		return SWITCH_STATUS_FALSE;
-	}
-
-	if (esl_send_recv_timed(&handle, "event plain CUSTOM " HT_EVENT_SESSIONS_PURGE_DONE,
-							(uint32_t) ack_ms) != ESL_SUCCESS) {
-		ht_esl_fail(res, "ack subscribe failed: %s", handle.err);
-		esl_disconnect(&handle);
-		return SWITCH_STATUS_FALSE;
-	}
-
-	/* Fail fast when the source's event_socket rejects the subscription
-	 * (e.g. `esl-allowed-events` without this subclass): waiting for an ack
-	 * that can never arrive would burn the whole timeout. */
-	if (strncmp(switch_str_nil(handle.last_sr_reply), "+OK", 3)) {
-		ht_esl_fail(res, "ack subscribe rejected: %s", handle.last_sr_reply);
-		esl_disconnect(&handle);
-		return SWITCH_STATUS_FALSE;
-	}
-
-	headers[n++] = "target";
-	headers[n++] = switch_str_nil(target);
-	headers[n++] = "source";
-	headers[n++] = switch_str_nil(source);
-	headers[n++] = "uuids";
-	headers[n++] = uuids;
-
-	if (ht_esl_event_create(&event, HT_EVENT_SESSIONS_PURGE) != ESL_SUCCESS) {
-		ht_esl_fail(res, "%s", "cannot create event");
-		esl_disconnect(&handle);
-		return SWITCH_STATUS_FALSE;
-	}
-
-	for (n = 0; n < 3; n++) {
-		const char *name = headers[2 * n];
-		const char *value = headers[2 * n + 1];
-
-		if (!zstr(name) && value) {
-			esl_event_add_header_string(event, ESL_STACK_BOTTOM, name, value);
-		}
-	}
-
-	if (ht_esl_send_event(&handle, event, ack_ms) != ESL_SUCCESS) {
-		ht_esl_fail(res, "sendevent failed: %s", handle.err);
-		esl_event_destroy(&event);
-		esl_disconnect(&handle);
-		return SWITCH_STATUS_FALSE;
-	}
-
-	if (strncmp(switch_str_nil(handle.last_sr_reply), "+OK", 3)) {
-		ht_esl_fail(res, "sendevent rejected: %s", handle.last_sr_reply);
-		esl_event_destroy(&event);
-		esl_disconnect(&handle);
-		return SWITCH_STATUS_FALSE;
-	}
-
-	esl_event_destroy(&event);
-
-	started = switch_micro_time_now();
-	deadline = started + (switch_time_t) ack_ms * 1000;
 
 	for (;;) {
 		switch_time_t now = switch_micro_time_now();
@@ -415,39 +427,30 @@ static switch_status_t ht_esl_purge_once(const char *host, const ht_esl_cfg_t *c
 			break;
 		}
 
-		/*
-		 * check_q = 1: mod_event_socket fires the CUSTOM event BEFORE it
-		 * writes "+OK" to sendevent, so the ack can be read by
-		 * esl_send_recv() and queued in handle->race_event. With check_q = 0
-		 * it would be invisible and the loop would burn the full timeout.
-		 */
-		if (esl_recv_event_timed(&handle, (uint32_t) remain_ms, 1, &ev) != ESL_SUCCESS || !ev) {
+		if (esl_recv_event_timed(handle, (uint32_t) remain_ms, 1, &ev) != ESL_SUCCESS || !ev) {
 			break;
 		}
 
-		/*
-		 * A plain-format event arrives WRAPPED: the outer packet is
-		 * "Content-Type: text/event-plain" and the real headers sit in the
-		 * body (URL-encoded). libesl parses that body into
-		 * handle->last_ievent but returns the WRAPPER via save_event, so the
-		 * wrapper has no Event-Subclass. Parse the body ourselves; fall back
-		 * to last_ievent/the event itself.
-		 */
 		{
 			const char *ctype = esl_event_get_header(ev, "Content-Type");
-			esl_event_t *real = handle.last_ievent ? handle.last_ievent : ev;
-			char *bsub = NULL, *btgt = NULL, *bsrc = NULL;
+			esl_event_t *real = handle->last_ievent ? handle->last_ievent : ev;
+			char *bsub = NULL, *btgt = NULL, *bsrc = NULL, *bbatch = NULL, *bidx = NULL;
 			char *bcln = NULL, *bfld = NULL, *bncln = NULL, *bnfld = NULL;
-			const char *sub, *etarget, *esource, *cleaned, *failed, *ncleaned, *nfailed;
+			char *bcleaned = NULL, *bfailed = NULL;
+			const char *sub, *etarget, *esource, *ebatch, *eidx;
+			const char *cleaned = NULL, *failed = NULL, *ncleaned, *nfailed;
+			const char *body = NULL;
 
 			if (!zstr(ctype) && !strcasecmp(ctype, "text/event-plain") && !zstr(ev->body)) {
 				bsub = ht_esl_plain_header(ev->body, "Event-Subclass");
 				btgt = ht_esl_plain_header(ev->body, "target");
 				bsrc = ht_esl_plain_header(ev->body, "source");
-				bcln = ht_esl_plain_header(ev->body, "uuids_cleaned");
-				bfld = ht_esl_plain_header(ev->body, "uuids_failed");
+				bbatch = ht_esl_plain_header(ev->body, "batch-id");
+				bidx = ht_esl_plain_header(ev->body, "chunk-index");
 				bncln = ht_esl_plain_header(ev->body, "cleaned");
 				bnfld = ht_esl_plain_header(ev->body, "failed");
+				bcln = ht_esl_plain_header(ev->body, "uuids_cleaned");
+				bfld = ht_esl_plain_header(ev->body, "uuids_failed");
 			}
 
 			sub = bsub ? bsub : esl_event_get_header(real, "Event-Subclass");
@@ -455,18 +458,25 @@ static switch_status_t ht_esl_purge_once(const char *host, const ht_esl_cfg_t *c
 			if (!zstr(sub) && !strcmp(sub, HT_EVENT_SESSIONS_PURGE_DONE)) {
 				etarget = btgt ? btgt : esl_event_get_header(real, "target");
 				esource = bsrc ? bsrc : esl_event_get_header(real, "source");
-				cleaned = bcln ? bcln : esl_event_get_header(real, "uuids_cleaned");
-				failed = bfld ? bfld : esl_event_get_header(real, "uuids_failed");
+				ebatch = bbatch ? bbatch : esl_event_get_header(real, "batch-id");
+				eidx = bidx ? bidx : esl_event_get_header(real, "chunk-index");
 				ncleaned = bncln ? bncln : esl_event_get_header(real, "cleaned");
 				nfailed = bnfld ? bnfld : esl_event_get_header(real, "failed");
 
 				if ((zstr(etarget) || !strcmp(etarget, switch_str_nil(target))) &&
-					(zstr(esource) || !strcmp(esource, switch_str_nil(source)))) {
-					/*
-					 * ack-lists=false: the source omits the big lists and
-					 * sends only numeric cleaned=<n>/failed=<n>. Keep the
-					 * lists NULL and take the counters from the headers.
-					 */
+					(zstr(esource) || !strcmp(esource, switch_str_nil(source))) &&
+					(zstr(batch_id) || zstr(ebatch) || !strcmp(ebatch, batch_id)) &&
+					(zstr(eidx) || atoi(eidx) == chunk_index)) {
+					body = esl_event_get_body(real);
+					if (!zstr(body)) {
+						bcleaned = ht_esl_body_value(body, "cleaned");
+						bfailed = ht_esl_body_value(body, "failed");
+					}
+					cleaned = bcleaned ? bcleaned
+						: (bcln ? bcln : esl_event_get_header(real, "uuids_cleaned"));
+					failed = bfailed ? bfailed
+						: (bfld ? bfld : esl_event_get_header(real, "uuids_failed"));
+
 					res->uuids_cleaned = zstr(cleaned) ? NULL : strdup(cleaned);
 					res->uuids_failed = zstr(failed) ? NULL : strdup(failed);
 
@@ -489,10 +499,14 @@ static switch_status_t ht_esl_purge_once(const char *host, const ht_esl_cfg_t *c
 			free(bsub);
 			free(btgt);
 			free(bsrc);
+			free(bbatch);
+			free(bidx);
 			free(bcln);
 			free(bfld);
 			free(bncln);
 			free(bnfld);
+			free(bcleaned);
+			free(bfailed);
 
 			if (matched || !zstr(res->error)) {
 				esl_event_destroy(&ev);
@@ -513,62 +527,261 @@ static switch_status_t ht_esl_purge_once(const char *host, const ht_esl_cfg_t *c
 						"no sessions_purge_done ack within %d ms", ack_ms);
 	}
 
-	esl_disconnect(&handle);
-
 	return status;
 }
 
-switch_status_t ht_esl_sessions_purge(const char *host, const ht_esl_cfg_t *cfg,
-									  const char *source, const char *target,
-									  const char *uuids, ht_esl_result_t *res)
+static int ht_esl_chunk_count(int n)
 {
-	ht_esl_result_t tmp;
+	return (n <= 0) ? 1 : (n + HT_CHUNK_MAX - 1) / HT_CHUNK_MAX;
+}
+
+static int ht_esl_chunk_size(int n, int index)
+{
+	int offset;
+
+	if (n <= 0) {
+		return 0;
+	}
+
+	offset = index * HT_CHUNK_MAX;
+
+	if (offset >= n) {
+		return 0;
+	}
+
+	return (n - offset > HT_CHUNK_MAX) ? HT_CHUNK_MAX : (n - offset);
+}
+
+static char *ht_esl_chunk_csv(const char *const *uuids, int n, int index)
+{
+	int offset = (n <= 0) ? 0 : index * HT_CHUNK_MAX;
+	int count = ht_esl_chunk_size(n, index);
+	size_t cap = (size_t) count * HT_UUID_LEN + 1;
+	char *out;
+	size_t len = 0;
+	int i;
+
+	if (!(out = malloc(cap))) {
+		return NULL;
+	}
+
+	out[0] = '\0';
+
+	for (i = 0; i < count; i++) {
+		len += switch_snprintf(out + len, cap - len, "%s%s",
+							   i ? "," : "", uuids[offset + i]);
+	}
+
+	return out;
+}
+
+static void ht_esl_complete_chunk(ht_esl_chunk_cb_t cb, void *cb_ctx,
+								  const char *batch_id,
+								  int index, int total, int requested,
+								  int cleaned, int failed,
+								  const char *uuids_cleaned, const char *uuids_failed,
+								  const char *result)
+{
+	ht_esl_chunk_result_t chunk;
+
+	if (!cb) {
+		return;
+	}
+
+	memset(&chunk, 0, sizeof(chunk));
+	chunk.batch_id = batch_id;
+	chunk.chunk_index = index;
+	chunk.chunk_total = total;
+	chunk.requested = requested;
+	chunk.cleaned = cleaned;
+	chunk.failed = failed;
+	chunk.uuids_cleaned = uuids_cleaned;
+	chunk.uuids_failed = uuids_failed;
+	chunk.result = result;
+
+	cb(cb_ctx, &chunk);
+}
+
+/* Complete chunks [from, total) synthetically (never sent / not acked). */
+static void ht_esl_complete_rest(ht_esl_chunk_cb_t cb, void *cb_ctx,
+								 const char *batch_id,
+								 int from, int total, int n, const char *result)
+{
+	int i;
+
+	for (i = from; i < total; i++) {
+		int count = ht_esl_chunk_size(n, i);
+
+		ht_esl_complete_chunk(cb, cb_ctx, batch_id, i, total, count, 0, count,
+							  NULL, NULL, result);
+	}
+}
+
+static switch_status_t ht_esl_send_chunk(esl_handle_t *handle, int ack_ms,
+										 const char *source, const char *target,
+										 const char *batch_id, int index, int total,
+										 const char *csv)
+{
+	esl_event_t *event = NULL;
+	const char *headers[10];
+	char idx[16], ttl[16];
+	int n;
+	esl_status_t st;
+
+	if (ht_esl_event_create(&event, HT_EVENT_SESSIONS_PURGE,
+							HT_EVENT_SCHEMA_VERSION_CHUNKED) != ESL_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	switch_snprintf(idx, sizeof(idx), "%d", index);
+	switch_snprintf(ttl, sizeof(ttl), "%d", total);
+
+	headers[0] = "target"; headers[1] = switch_str_nil(target);
+	headers[2] = "source"; headers[3] = switch_str_nil(source);
+	headers[4] = "batch-id"; headers[5] = batch_id;
+	headers[6] = "chunk-index"; headers[7] = idx;
+	headers[8] = "chunk-total"; headers[9] = ttl;
+
+	for (n = 0; n < 5; n++) {
+		esl_event_add_header_string(event, ESL_STACK_BOTTOM,
+									headers[2 * n], headers[2 * n + 1]);
+	}
+
+	esl_event_add_body(event, "%s", switch_str_nil(csv));
+
+	st = ht_esl_send_event(handle, event, ack_ms);
+	esl_event_destroy(&event);
+
+	if (st != ESL_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	return (strncmp(switch_str_nil(handle->last_sr_reply), "+OK", 3) == 0)
+		? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
+}
+
+/* Connect with the configured CONNECT retries (an ack timeout is never retried). */
+static switch_status_t ht_esl_open_retry(esl_handle_t *handle, const char *host,
+										 const ht_esl_cfg_t *cfg, ht_esl_result_t *res)
+{
+	int retry = (cfg && cfg->retry > 0) ? cfg->retry : 0;
 	int attempt;
-	int retry;
-
-	if (!res) {
-		return SWITCH_STATUS_FALSE;
-	}
-
-	/* Release any lists a previous call left in a reused result. */
-	ht_esl_result_free(res);
-	memset(res, 0, sizeof(*res));
-
-	if (zstr(host) || zstr(uuids)) {
-		ht_esl_fail(res, "%s", "no host or uuids");
-		return SWITCH_STATUS_FALSE;
-	}
-
-	retry = (cfg && cfg->retry > 0) ? cfg->retry : 0;
 
 	for (attempt = 0; ; attempt++) {
-		memset(&tmp, 0, sizeof(tmp));
-
-		if (ht_esl_purge_once(host, cfg, source, target, uuids, &tmp) == SWITCH_STATUS_SUCCESS) {
-			*res = tmp;			/* ownership of the ack lists moves to res */
+		if (ht_esl_open(handle, host, cfg, res) == SWITCH_STATUS_SUCCESS) {
 			return SWITCH_STATUS_SUCCESS;
 		}
 
-		/*
-		 * retry/retry-interval-ms are CONNECT retries: a transient network or
-		 * host failure. Once connected, an ack timeout is not retried (the
-		 * source module did not answer within ack-timeout-ms).
-		 */
-		if (attempt >= retry || tmp.connected) {
-			*res = tmp;
+		if (attempt >= retry) {
 			return SWITCH_STATUS_FALSE;
 		}
 
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "sessions_purge to %s: connect attempt %d/%d failed (%s), "
 						  "retrying in %d ms\n",
-						  host, attempt + 1, retry + 1, tmp.error,
+						  host, attempt + 1, retry + 1, res->error,
 						  cfg ? cfg->retry_interval_ms : 0);
-
-		ht_esl_result_free(&tmp);
 
 		if (cfg && cfg->retry_interval_ms > 0) {
 			switch_sleep((uint64_t) cfg->retry_interval_ms * 1000);
 		}
 	}
+}
+
+switch_status_t ht_esl_sessions_purge_batch(const char *host, const ht_esl_cfg_t *cfg,
+											const char *source, const char *target,
+											const char *const *uuids, int n,
+											ht_esl_chunk_cb_t cb, void *cb_ctx,
+											int *out_cleaned, int *out_failed,
+											int *out_chunks)
+{
+	esl_handle_t handle;
+	ht_esl_result_t res;
+	char batch_id[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	int chunk_total = ht_esl_chunk_count(n);
+	int ack_ms = ht_esl_ack_ms(cfg);
+	int total_cleaned = 0, total_failed = 0;
+	int i;
+	switch_status_t overall = SWITCH_STATUS_SUCCESS;
+
+	if (out_cleaned) {
+		*out_cleaned = 0;
+	}
+	if (out_failed) {
+		*out_failed = 0;
+	}
+	if (out_chunks) {
+		*out_chunks = chunk_total;
+	}
+
+	/* Generate the shared batch id first: even a failed connect reports it. */
+	switch_uuid_str(batch_id, sizeof(batch_id));
+
+	if (zstr(host)) {
+		ht_esl_complete_rest(cb, cb_ctx, batch_id, 0, chunk_total, n, "fail connect");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	memset(&res, 0, sizeof(res));
+
+	if (ht_esl_open_retry(&handle, host, cfg, &res) != SWITCH_STATUS_SUCCESS) {
+		ht_esl_complete_rest(cb, cb_ctx, batch_id, 0, chunk_total, n, "fail connect");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (ht_esl_subscribe_ack(&handle, ack_ms, &res) != SWITCH_STATUS_SUCCESS) {
+		ht_esl_complete_rest(cb, cb_ctx, batch_id, 0, chunk_total, n, "fail connect");
+		esl_disconnect(&handle);
+		return SWITCH_STATUS_FALSE;
+	}
+
+	for (i = 0; i < chunk_total; i++) {
+		char *csv = ht_esl_chunk_csv(uuids, n, i);
+
+		if (!csv) {
+			ht_esl_complete_rest(cb, cb_ctx, batch_id, i, chunk_total, n, "fail connect");
+			overall = SWITCH_STATUS_FALSE;
+			break;
+		}
+
+		ht_esl_result_free(&res);
+		memset(&res, 0, sizeof(res));
+
+		if (ht_esl_send_chunk(&handle, ack_ms, source, target, batch_id,
+							  i, chunk_total, csv) != SWITCH_STATUS_SUCCESS) {
+			free(csv);
+			ht_esl_complete_rest(cb, cb_ctx, batch_id, i, chunk_total, n, "no response");
+			overall = SWITCH_STATUS_FALSE;
+			break;
+		}
+
+		free(csv);
+
+		if (ht_esl_wait_ack(&handle, target, source, batch_id, i, ack_ms, &res)
+			!= SWITCH_STATUS_SUCCESS) {
+			ht_esl_complete_rest(cb, cb_ctx, batch_id, i, chunk_total, n,
+								 res.connected ? "no response" : "fail connect");
+			overall = SWITCH_STATUS_FALSE;
+			break;
+		}
+
+		ht_esl_complete_chunk(cb, cb_ctx, batch_id, i, chunk_total,
+							  ht_esl_chunk_size(n, i),
+							  res.purged, res.failed,
+							  res.uuids_cleaned, res.uuids_failed, "ok");
+		total_cleaned += res.purged;
+		total_failed += res.failed;
+	}
+
+	ht_esl_result_free(&res);
+	esl_disconnect(&handle);
+
+	if (out_cleaned) {
+		*out_cleaned = total_cleaned;
+	}
+	if (out_failed) {
+		*out_failed = total_failed;
+	}
+
+	return overall;
 }

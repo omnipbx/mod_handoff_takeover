@@ -1162,31 +1162,51 @@ static void ht_cleanup_source_rows(switch_cache_db_handle_t *db, const char *uui
  * Publish handoff_takeover::sessions_purge_done on this node (spec v2 11.2.1).
  * The same event travels back over ESL from the source; the target re-fires it
  * locally so a consumer sees one uniform ack regardless of who reports.
+ *
+ * Schema 2: every chunk gets its own done event carrying the shared batch-id
+ * and chunk-index/chunk-total, so a consumer can sum the chunks. The uuid
+ * lists travel in the body ("cleaned:<csv>\nfailed:<csv>"); the numeric
+ * counters stay as headers.
  */
 static void ht_fire_purge_done(const char *source, const char *target,
+							   const char *batch_id, int chunk_index, int chunk_total,
 							   const char *cleaned, const char *failed,
 							   int n_cleaned, int n_failed, switch_bool_t include_lists,
 							   const char *result)
 {
 	switch_event_t *event = NULL;
+	char idx[16], ttl[16];
 
-	if (ht_event_create(&event, HT_EVENT_SESSIONS_PURGE_DONE) == SWITCH_STATUS_SUCCESS) {
+	switch_snprintf(idx, sizeof(idx), "%d", chunk_index);
+	switch_snprintf(ttl, sizeof(ttl), "%d", chunk_total);
+
+	if (ht_event_create_v(&event, HT_EVENT_SESSIONS_PURGE_DONE,
+						  HT_EVENT_SCHEMA_VERSION_CHUNKED) == SWITCH_STATUS_SUCCESS) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "batch-id", switch_str_nil(batch_id));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "chunk-index", idx);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "chunk-total", ttl);
 		/*
 		 * result: "ok" for a real ack from the source, "fail connect" /
 		 * "no response" for the synthetic ack the target publishes itself.
 		 */
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", switch_str_nil(result));
 
-		/* ack-lists=false keeps the event small: counters only. */
-		if (include_lists) {
-			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_cleaned", switch_str_nil(cleaned));
-			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_failed", switch_str_nil(failed));
-		}
-
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "cleaned", "%d", n_cleaned);
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "failed", "%d", n_failed);
+
+		/* ack-lists=false keeps the event small: counters only. */
+		if (include_lists) {
+			char *body = switch_mprintf("cleaned:%s\nfailed:%s\n",
+										switch_str_nil(cleaned), switch_str_nil(failed));
+
+			if (body) {
+				switch_event_add_body(event, "%s", body);
+				free(body);
+			}
+		}
+
 		switch_event_fire(&event);
 	}
 }
@@ -1201,7 +1221,7 @@ static void ht_fire_purge_done(const char *source, const char *target,
 static void ht_fire_source_unreachable(const char *source, const char *target,
 									   const char *host, int port,
 									   const char *reason, int requested,
-									   const char *result)
+									   const char *batch_id, const char *result)
 {
 	switch_event_t *event = NULL;
 	char hostport[128];
@@ -1215,9 +1235,131 @@ static void ht_fire_source_unreachable(const char *source, const char *target,
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "reason", switch_str_nil(reason));
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "requested", "%d", requested);
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "event", HT_EVENT_SESSIONS_PURGE);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "batch-id", switch_str_nil(batch_id));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", switch_str_nil(result));
 		switch_event_fire(&event);
 	}
+}
+
+/* Split a CSV into a heap array of uuid pointers (the buffer owns the text). */
+static int ht_purge_split_csv(const char *csv, int requested, char **out_buf, char ***out_argv)
+{
+	char *buf;
+	char **argv;
+	int n;
+
+	*out_buf = NULL;
+	*out_argv = NULL;
+
+	if (zstr(csv) || requested <= 0) {
+		return 0;
+	}
+
+	if (!(buf = strdup(csv))) {
+		return 0;
+	}
+
+	if (!(argv = calloc((size_t) requested, sizeof(*argv)))) {
+		free(buf);
+		return 0;
+	}
+
+	n = switch_separate_string(buf, ',', argv, requested);
+
+	*out_buf = buf;
+	*out_argv = argv;
+
+	return n;
+}
+
+/* One done event per chunk; a single source_unreachable per failed batch. */
+struct ht_purge_notify_ctx {
+	const char *source;
+	const char *target;
+	const char *host;
+	int port;
+	switch_bool_t ack_lists;
+	int requested;
+	int unreachable_fired;
+};
+
+static void ht_purge_chunk_cb(void *ctx, const ht_esl_chunk_result_t *chunk)
+{
+	struct ht_purge_notify_ctx *c = (struct ht_purge_notify_ctx *) ctx;
+	switch_bool_t ok = !strcmp(switch_str_nil(chunk->result), "ok");
+
+	if (!ok && !c->unreachable_fired) {
+		c->unreachable_fired = 1;
+		ht_fire_source_unreachable(c->source, c->target, c->host, c->port,
+								   chunk->result, c->requested,
+								   chunk->batch_id, chunk->result);
+	}
+
+	ht_fire_purge_done(c->source, c->target, chunk->batch_id,
+					   chunk->chunk_index, chunk->chunk_total,
+					   chunk->uuids_cleaned, chunk->uuids_failed,
+					   chunk->cleaned, chunk->failed, c->ack_lists, chunk->result);
+}
+
+/*
+ * No ESL host: publish a synthetic "fail connect" done per chunk locally, so
+ * the outcome is never silent even when the source address is unknown.
+ */
+static void ht_purge_notify_no_host(const char *source, const char *target,
+									const char *csv, int requested,
+									switch_bool_t ack_lists)
+{
+	char batch_id[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	char *buf = NULL;
+	char **argv = NULL;
+	int n = 0;
+	int total = (requested <= 0) ? 1 : (requested + HT_CHUNK_MAX - 1) / HT_CHUNK_MAX;
+	int i;
+
+	switch_uuid_str(batch_id, sizeof(batch_id));
+	n = ht_purge_split_csv(csv, requested, &buf, &argv);
+
+	ht_fire_source_unreachable(source, target, "", 0, "no source_local_ip",
+							   requested, batch_id, "fail connect");
+
+	for (i = 0; i < total; i++) {
+		int off = i * HT_CHUNK_MAX;
+		int cnt = 0;
+		char *failed_csv = NULL;
+
+		if (requested > 0) {
+			cnt = requested - off;
+
+			if (cnt > HT_CHUNK_MAX) {
+				cnt = HT_CHUNK_MAX;
+			}
+			if (cnt < 0) {
+				cnt = 0;
+			}
+		}
+
+		if (ack_lists && cnt > 0 && argv) {
+			int j;
+			size_t cap = (size_t) cnt * HT_UUID_LEN + 1;
+			size_t len = 0;
+
+			if ((failed_csv = malloc(cap))) {
+				failed_csv[0] = '\0';
+
+				for (j = 0; j < cnt && off + j < n; j++) {
+					len += switch_snprintf(failed_csv + len, cap - len, "%s%s",
+										   j ? "," : "", argv[off + j]);
+				}
+			}
+		}
+
+		ht_fire_purge_done(source, target, batch_id, i, total,
+						   NULL, failed_csv, 0, cnt, ack_lists, "fail connect");
+		free(failed_csv);
+	}
+
+	free(argv);
+	free(buf);
 }
 
 /*
@@ -1226,19 +1368,24 @@ static void ht_fire_source_unreachable(const char *source, const char *target,
  * deletes the recovery row for EVERY node. Best effort: a timeout does not
  * stop the transfer, because the normal failure case is a dead source.
  *
- * The source answers with sessions_purge_done over the same ESL connection
- * (uuids_cleaned / uuids_failed). On a timeout we do not know the outcome, so
- * every uuid is reported as failed and the ack is still published locally.
+ * The batch is sent in HT_CHUNK_MAX-sized chunks over ONE ESL connection. The
+ * source answers each chunk with sessions_purge_done; a timeout at chunk i
+ * synthetically completes i..N-1 as "no response" (connect failures become
+ * "fail connect"). One done event is published locally per chunk.
  */
 static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
 								   const char *source_uuid, const char *csv, int requested)
 {
 	ht_esl_cfg_t ecfg;
-	ht_esl_result_t res = { 0 };
+	struct ht_purge_notify_ctx ctx;
+	char *buf = NULL;
+	char **argv = NULL;
+	int n = 0;
+	int out_cleaned = 0, out_failed = 0, out_chunks = 0;
 	switch_status_t status;
 	switch_time_t started;
 
-	if (zstr(host) || zstr(csv)) {
+	if (zstr(host)) {
 		return;
 	}
 
@@ -1276,8 +1423,21 @@ static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
 		switch_copy_string(ecfg.password, "ClueCon", sizeof(ecfg.password));
 	}
 
+	n = ht_purge_split_csv(csv, requested, &buf, &argv);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.source = source_uuid;
+	ctx.target = ht_globals.switchs_uuid;
+	ctx.host = host;
+	ctx.port = (int) ecfg.port;
+	ctx.ack_lists = ecfg.ack_lists;
+	ctx.requested = requested;
+
 	started = switch_micro_time_now();
-	status = ht_esl_sessions_purge(host, &ecfg, source_uuid, ht_globals.switchs_uuid, csv, &res);
+	status = ht_esl_sessions_purge_batch(host, &ecfg, source_uuid, ht_globals.switchs_uuid,
+										 (const char *const *) argv, n,
+										 ht_purge_chunk_cb, &ctx,
+										 &out_cleaned, &out_failed, &out_chunks);
 
 	HT_DEBUG("handoff_takeover: switchs_uuid=%s source=%s:%d result=%s took=%dms\n",
 			 switch_str_nil(source_uuid), host, (int) ecfg.port,
@@ -1286,30 +1446,17 @@ static void ht_notify_source_purge(const ht_config_t *cfg, const char *host,
 
 	if (status == SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-						  "handoff_takeover: sessions_purge to %s:%d: purged=%d failed=%d\n",
-						  host, (int) ecfg.port, res.purged, res.failed);
-		ht_fire_purge_done(source_uuid, ht_globals.switchs_uuid,
-						   res.uuids_cleaned, res.uuids_failed,
-						   res.purged, res.failed, ecfg.ack_lists, "ok");
+						  "handoff_takeover: sessions_purge to %s:%d: purged=%d failed=%d chunks=%d\n",
+						  host, (int) ecfg.port, out_cleaned, out_failed, out_chunks);
 	} else {
-		/*
-		 * Distinguish the two failure modes on the synthetic ack:
-		 *  - connect never succeeded        -> "fail connect";
-		 *  - connected, but no ack in time  -> "no response".
-		 */
-		const char *result = res.connected ? "no response" : "fail connect";
-
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-						  "handoff_takeover: sessions_purge to %s:%d not confirmed (%s): %s; "
-						  "the source keeps its sessions, continuing\n",
-						  host, (int) ecfg.port, result, switch_str_nil(res.error));
-		ht_fire_source_unreachable(source_uuid, ht_globals.switchs_uuid,
-								   host, (int) ecfg.port, res.error, requested, result);
-		ht_fire_purge_done(source_uuid, ht_globals.switchs_uuid, "", csv,
-						   0, requested, ecfg.ack_lists, result);
+						  "handoff_takeover: sessions_purge to %s:%d not confirmed on every "
+						  "chunk; the source keeps its sessions, continuing\n",
+						  host, (int) ecfg.port);
 	}
 
-	ht_esl_result_free(&res);
+	free(argv);
+	free(buf);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1581,12 +1728,11 @@ switch_status_t ht_recover_profile(const char *profile_name, const ht_uuid_filte
 
 			/*
 			 * No host to connect to: report the same machine-readable signal
-			 * a failed connect produces, so the purge outcome is never silent.
+			 * a failed connect produces (one source_unreachable plus one done
+			 * per chunk), so the purge outcome is never silent.
 			 */
-			ht_fire_source_unreachable(g->source_uuid, ht_globals.switchs_uuid, "", 0,
-									   "no source_local_ip", g->csv.n, "fail connect");
-			ht_fire_purge_done(g->source_uuid, ht_globals.switchs_uuid, "", g->csv.buf,
-							   0, g->csv.n, ack_lists, "fail connect");
+			ht_purge_notify_no_host(g->source_uuid, ht_globals.switchs_uuid,
+									g->csv.buf, g->csv.n, ack_lists);
 		} else {
 			ht_notify_source_purge(cfg, g->host, g->source_uuid, g->csv.buf, g->csv.n);
 		}

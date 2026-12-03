@@ -52,6 +52,8 @@
  * `schema-version` so a consumer can pin the field set it was written for.
  */
 #define HT_EVENT_SCHEMA_VERSION "1"
+/* Network events with batch-id/chunk-index/chunk-total and CSV bodies. */
+#define HT_EVENT_SCHEMA_VERSION_CHUNKED "2"
 
 /* CUSTOM event subclasses (spec v2 11.2, 11.2.1) */
 #define HT_EVENT_TAKEOVER_DONE    "handoff_takeover::takeover_done"
@@ -78,14 +80,19 @@
 #define HT_HOSTNAME_LEN 64
 
 /*
- * Max uuid entries carried by one event header: the `uuids` request and the
- * `uuids_cleaned`/`uuids_failed` ack lists. Kept here so both ht_purge.h and
- * ht_esl.h use one value. Worst-case ack payload is
- * HT_UUID_CSV_MAX_UUIDS * 37 ~= 37 KiB, which still fits the 64 KiB libesl
- * packet limit (see spec v2 11.2.1).
+ * Chunking (spec v2 11.2.1). One sessions_purge / sessions_purge_done event
+ * carries at most HT_CHUNK_MAX uuids; the receiver already caps a CSV list at
+ * this value (HT_PURGE_MAX_UUIDS). Worst case is HT_CHUNK_MAX * 37 ~= 37 KiB,
+ * which fits the 64 KiB libesl packet with room for the headers.
+ *
+ * HT_MAX_CHUNKS is the upper bound for one batch: a profile pass collects at
+ * most HT_MAX_ROWS rows (the local `purge all` snapshot is HT_SESSION_PORTS_MAX,
+ * numerically the same today).
  */
-#define HT_UUID_CSV_MAX_UUIDS 1024
+#define HT_CHUNK_MAX          1024
+#define HT_UUID_CSV_MAX_UUIDS HT_CHUNK_MAX
 #define HT_UUID_CSV_MAX_LEN   (HT_UUID_CSV_MAX_UUIDS * HT_UUID_LEN)
+#define HT_MAX_CHUNKS         ((HT_MAX_ROWS + HT_CHUNK_MAX - 1) / HT_CHUNK_MAX)
 
 /* Configuration and template limits (spec v2 7.8.10, 13) */
 #define HT_TPL_MAX_LEN      4096	/* one template (attribute value) */
@@ -108,7 +115,7 @@
 #define HT_SQL_MAX_FRAGMENTS  8
 #define HT_SQL_MAX_QUERIES    16
 #define HT_SQL_MAX_PARAMS     8
-#define HT_SQL_MAX_IN_UUIDS   1000			/* uuid values in one IN (...) */
+#define HT_SQL_MAX_IN_UUIDS   HT_CHUNK_MAX	/* uuid values in one IN (...) */
 #define HT_SQL_ID_LEN         32
 #define HT_SQL_MODE_LEN       24
 
@@ -177,6 +184,9 @@ switch_bool_t ht_parse_quota(const char *s, uint32_t *out);
  * helper so a consumer always sees the version, even for a new event.
  */
 switch_status_t ht_event_create(switch_event_t **event, const char *subclass);
+/* Same, but with an explicit schema-version (chunked network events use "2"). */
+switch_status_t ht_event_create_v(switch_event_t **event, const char *subclass,
+								  const char *schema_version);
 void ht_counters_takeover_started(void);
 void ht_counters_takeover_finished(switch_bool_t ok, int recovered, const char *profile);
 

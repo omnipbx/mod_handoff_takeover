@@ -23,6 +23,14 @@
 #include "ht_config.h"
 
 /*
+ * The list form (API `purge all`, a local snapshot) is not bound by the 64 KiB
+ * ESL packet: it may carry up to HT_SESSION_PORTS_MAX entries. The CSV/event
+ * form stays at HT_PURGE_MAX_UUIDS (== HT_CHUNK_MAX), because one event must
+ * fit the ESL packet.
+ */
+#define HT_PURGE_MAX_LIST_UUIDS HT_SESSION_PORTS_MAX
+
+/*
  * Pick a temporary uuid that is guaranteed to be absent from session_table.
  * The value must be exactly SWITCH_UUID_FORMATTED_LENGTH chars: the endpoint
  * keeps its own copy in sofia_private.uuid_str[SWITCH_UUID_FORMATTED_LENGTH+1].
@@ -295,11 +303,11 @@ static switch_status_t ht_purge_kill_list_ex(const char *const *uuids, int n,
 		return SWITCH_STATUS_SUCCESS;
 	}
 
-	if (n > HT_PURGE_MAX_UUIDS) {
+	if (n > HT_PURGE_MAX_LIST_UUIDS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "handoff_takeover: purge list has %d entries, limit is %d; "
-						  "the rest is ignored\n", n, HT_PURGE_MAX_UUIDS);
-		n = HT_PURGE_MAX_UUIDS;
+						  "the rest is ignored\n", n, HT_PURGE_MAX_LIST_UUIDS);
+		n = HT_PURGE_MAX_LIST_UUIDS;
 	}
 
 	if (!(list = calloc((size_t) n, sizeof(*list)))) {
@@ -409,6 +417,24 @@ static switch_status_t ht_purge_kill_csv_ex(const char *csv, ht_purge_report_t *
 		return SWITCH_STATUS_SUCCESS;
 	}
 
+	{
+		const char *p;
+		unsigned int items = 1;
+
+		for (p = csv; *p; p++) {
+			if (*p == ',') {
+				items++;
+			}
+		}
+
+		if (items > HT_PURGE_MAX_UUIDS) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: purge csv has %u entries, limit is %d; "
+							  "the rest is ignored (send in chunks)\n",
+							  items, HT_PURGE_MAX_UUIDS);
+		}
+	}
+
 	if (!(buf = strdup(csv))) {
 		rep->failed++;
 		return SWITCH_STATUS_MEMERR;
@@ -513,9 +539,12 @@ switch_status_t ht_uuid_kill_all(ht_purge_report_t *rep)
 static switch_event_node_t *ht_sessions_purge_node = NULL;
 
 struct ht_purge_job {
-	char *csv;
+	char *csv;					/* may be NULL for an empty chunk */
 	char target[64];
 	char source[64];
+	char batch_id[64];			/* schema 2: shared id of the whole batch */
+	int chunk_index;			/* schema 2: 0-based index of this chunk */
+	int chunk_total;			/* schema 2: number of chunks in the batch */
 	switch_bool_t ack_lists;	/* include uuids_cleaned/uuids_failed in the ack */
 	switch_memory_pool_t *thd_pool;	/* private pool for the thread attributes */
 };
@@ -524,27 +553,45 @@ struct ht_purge_job {
  * Publish handoff_takeover::sessions_purge_done locally on the source
  * (spec v2 11.2.1). The target receives the same event over ESL and re-fires
  * it on its own node, so both sides report one uniform ack.
+ *
+ * Schema 2: one done per chunk, carrying the shared batch-id and
+ * chunk-index/chunk-total. The uuid lists travel in the body.
  */
 static void ht_purge_fire_done(const char *source, const char *target,
+							   const char *batch_id, int chunk_index, int chunk_total,
 							   const char *cleaned, const char *failed,
 							   int n_cleaned, int n_failed, switch_bool_t include_lists)
 {
 	switch_event_t *event = NULL;
+	char idx[16], ttl[16];
 
-	if (ht_event_create(&event, HT_EVENT_SESSIONS_PURGE_DONE) == SWITCH_STATUS_SUCCESS) {
+	switch_snprintf(idx, sizeof(idx), "%d", chunk_index);
+	switch_snprintf(ttl, sizeof(ttl), "%d", chunk_total);
+
+	if (ht_event_create_v(&event, HT_EVENT_SESSIONS_PURGE_DONE,
+						  HT_EVENT_SCHEMA_VERSION_CHUNKED) == SWITCH_STATUS_SUCCESS) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "batch-id", switch_str_nil(batch_id));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "chunk-index", idx);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "chunk-total", ttl);
 		/* This is the source's real ack, so result is always "ok". */
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", "ok");
 
-		/* ack-lists=false keeps the event small: counters only. */
-		if (include_lists) {
-			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_cleaned", switch_str_nil(cleaned));
-			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuids_failed", switch_str_nil(failed));
-		}
-
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "cleaned", "%d", n_cleaned);
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "failed", "%d", n_failed);
+
+		/* ack-lists=false keeps the event small: counters only. */
+		if (include_lists) {
+			char *body = switch_mprintf("cleaned:%s\nfailed:%s\n",
+										switch_str_nil(cleaned), switch_str_nil(failed));
+
+			if (body) {
+				switch_event_add_body(event, "%s", body);
+				free(body);
+			}
+		}
+
 		switch_event_fire(&event);
 	}
 }
@@ -563,14 +610,16 @@ static void *SWITCH_THREAD_FUNC ht_purge_job_run(switch_thread_t *thread, void *
 
 	switch_log_printf(SWITCH_CHANNEL_LOG,
 					  status == SWITCH_STATUS_SUCCESS ? SWITCH_LOG_NOTICE : SWITCH_LOG_WARNING,
-					  "handoff_takeover: sessions_purge from %s: requested=%d found=%d "
-					  "purged=%d timeouts=%d failed=%d result=%s\n",
-					  switch_str_nil(job->target), rep.requested, rep.found,
-					  rep.purged, rep.timeouts, rep.failed,
+					  "handoff_takeover: sessions_purge from %s: batch=%s chunk=%d/%d "
+					  "requested=%d found=%d purged=%d timeouts=%d failed=%d result=%s\n",
+					  switch_str_nil(job->target), switch_str_nil(job->batch_id),
+					  job->chunk_index, job->chunk_total,
+					  rep.requested, rep.found, rep.purged, rep.timeouts, rep.failed,
 					  status == SWITCH_STATUS_SUCCESS ? "Ok" : "Failed");
 
-	ht_purge_fire_done(job->source, job->target, cleaned.buf, failed.buf,
-					   cleaned.n, failed.n, job->ack_lists);
+	ht_purge_fire_done(job->source, job->target, job->batch_id,
+					   job->chunk_index, job->chunk_total,
+					   cleaned.buf, failed.buf, cleaned.n, failed.n, job->ack_lists);
 
 	ht_uuid_csv_free(&cleaned);
 	ht_uuid_csv_free(&failed);
@@ -586,20 +635,65 @@ static void *SWITCH_THREAD_FUNC ht_purge_job_run(switch_thread_t *thread, void *
 }
 
 /*
+ * The schema-2 request carries the CSV in the event body. Accept both the raw
+ * CSV ("a,b,c") and a "uuids:<csv>" line, and fall back to the schema-1
+ * header. Returns a malloc'ed string or NULL.
+ */
+static char *ht_purge_event_uuids(switch_event_t *event)
+{
+	const char *body = switch_event_get_body(event);
+	const char *uuids = switch_event_get_header(event, "uuids");
+	const char *p;
+	const char *e;
+	char *out;
+
+	if (zstr(uuids) && !zstr(body)) {
+		p = (!strncasecmp(body, "uuids:", 6)) ? body + 6 : body;
+
+		if ((e = strchr(p, '\n'))) {
+			while (e > p && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) {
+				e--;
+			}
+		} else {
+			e = p + strlen(p);
+			while (e > p && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) {
+				e--;
+			}
+		}
+
+		if (e > p) {
+			out = malloc((size_t) (e - p) + 1);
+			if (out) {
+				memcpy(out, p, (size_t) (e - p));
+				out[e - p] = '\0';
+			}
+			return out;
+		}
+	}
+
+	return zstr(uuids) ? NULL : strdup(uuids);
+}
+
+/*
  * The source node listens permanently: it cannot know when the target will
  * move sessions. A wrong/foreign event (source != this node, target == this
- * node, empty uuids) is ignored without touching session_table.
+ * node) is ignored without touching session_table. A schema-2 empty chunk
+ * (no uuids) is still processed so its done event is published.
  */
 static void ht_on_sessions_purge(switch_event_t *event)
 {
 	const char *src = switch_event_get_header(event, "source");
 	const char *target = switch_event_get_header(event, "target");
-	const char *uuids = switch_event_get_header(event, "uuids");
+	const char *batch = switch_event_get_header(event, "batch-id");
+	const char *cidx = switch_event_get_header(event, "chunk-index");
+	const char *ctot = switch_event_get_header(event, "chunk-total");
 	const char *self = ht_globals.switchs_uuid;
 	struct ht_purge_job *job;
 	switch_threadattr_t *thd_attr = NULL;
 	switch_thread_t *thread = NULL;
 	switch_memory_pool_t *thd_pool = NULL;
+	char *uuids;
+	switch_bool_t chunked = (!zstr(batch) || !zstr(cidx) || !zstr(ctot));
 
 	if (zstr(self) || zstr(src) || strcasecmp(src, self)) {
 		HT_DEBUG("handoff_takeover: sessions_purge ignored: source=%s self=%s\n",
@@ -612,21 +706,31 @@ static void ht_on_sessions_purge(switch_event_t *event)
 		return;
 	}
 
-	if (zstr(uuids)) {
+	uuids = ht_purge_event_uuids(event);
+
+	if (zstr(uuids) && !chunked) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 						  "handoff_takeover: sessions_purge without uuids\n");
+		free(uuids);
 		return;
 	}
 
-	if (!(job = calloc(1, sizeof(*job))) || !(job->csv = strdup(uuids))) {
-		free(job);
+	if (!(job = calloc(1, sizeof(*job)))) {
+		free(uuids);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
 						  "handoff_takeover: sessions_purge: out of memory\n");
 		return;
 	}
 
+	job->csv = uuids;			/* NULL is a valid empty chunk */
 	switch_copy_string(job->target, switch_str_nil(target), sizeof(job->target));
 	switch_copy_string(job->source, switch_str_nil(src), sizeof(job->source));
+	switch_copy_string(job->batch_id, switch_str_nil(batch), sizeof(job->batch_id));
+	job->chunk_index = zstr(cidx) ? 0 : atoi(cidx);
+	job->chunk_total = zstr(ctot) ? 1 : atoi(ctot);
+	if (job->chunk_total < 1) {
+		job->chunk_total = 1;
+	}
 	job->ack_lists = SWITCH_TRUE;
 
 	{
