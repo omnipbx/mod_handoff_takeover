@@ -444,7 +444,7 @@ Tarantool-версии один-в-один.
 [`tarantool.conf.xml`](https://github.com/omnipbx/mod_tarantool/blob/main/conf/tarantool.conf.xml#L290-L293):
 
 ```sql
-ALTER TABLE recovery ADD COLUMN IF NOT EXISTS takeover            integer     NOT NULL DEFAULT 1;
+ALTER TABLE recovery ADD COLUMN IF NOT EXISTS takeover            integer     NOT NULL DEFAULT 0;
 ALTER TABLE recovery ADD COLUMN IF NOT EXISTS switchs_uuid        varchar(36) NOT NULL;
 ALTER TABLE recovery ADD COLUMN IF NOT EXISTS source_switchs_uuid varchar(36) NOT NULL;
 ALTER TABLE recovery ADD COLUMN IF NOT EXISTS source_local_ip     varchar(64) NOT NULL;
