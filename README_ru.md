@@ -333,7 +333,7 @@ end
 `box.ctl.wait_rw()` дожидается RW-режима узла, после чего регистрируются две
 SQL-функции (`exports={'SQL'}`, `is_deterministic=true`):
 
-- `GET_ALEG_BOND(metadata)` — возвращает uuid b-Leg (по актуальному
+- `get_aleg_bond(metadata)` — возвращает uuid b-Leg (по актуальному
   `signal_bond`, иначе по `originator`/`originating_leg_uuid` с учётом
   `transfer_history`) или `NULL`, если строка — вызываемый b-Leg. Именно её
   использует шаблон `pairs_*` в `<queries>` (§6.2) для связи ног;
@@ -398,7 +398,7 @@ box.schema.func.create('GET_VAR_TAG', {
 
 #### 2.6.3. `/etc/tarantool/app.socket/0001_recovery.sql` — тестовый SQL
 
-Проверочный запрос: пары a-Leg/b-Leg из `recovery`, где `GET_ALEG_BOND()`
+Проверочный запрос: пары a-Leg/b-Leg из `recovery`, где `get_aleg_bond()`
 вернул uuid, с расшифровкой направления и номеров через `GET_VAR_TAG()`.
 Используется для проверки функций и классификации ног перед прогоном
 `takeover`.
@@ -412,14 +412,206 @@ SELECT
     b.uuid AS bleg_uuid,
     GET_VAR_TAG(b.metadata, 'direction') AS bleg_direction,
     GET_VAR_TAG(b.metadata, 'sip_to_user') AS bleg_to
-FROM SEQSCAN recovery AS a
+FROM recovery AS a
 LEFT JOIN recovery AS b
-    ON GET_ALEG_BOND(a.metadata) = b.uuid
-WHERE GET_ALEG_BOND(a.metadata) IS NOT NULL;
+    ON get_aleg_bond(a.metadata) = b.uuid
+WHERE get_aleg_bond(a.metadata) IS NOT NULL;
 ```
 
 Пароли в листингах — стендовые
 (`P@ssw0rd`, `replsecret`); в production заменить.
+
+#### 2.6.4. Альтернатива: PostgreSQL вместо Tarantool
+
+Всё, что делает `mod_tarantool` (инъекция `takeover`/`switchs_uuid`/
+`source_switchs_uuid`/`source_local_ip` в `INSERT` и SQL-функции
+`get_aleg_bond`/`GET_VAR_TAG`), можно повторить на PostgreSQL:
+
+- дополнительные колонки — `ALTER TABLE recovery ...`;
+- автозаполнение при `INSERT` — `BEFORE INSERT`-триггер;
+- SQL-функции — PL/pgSQL-аналоги.
+
+Важно: `recovery.metadata` — это `text`, внутри которого лежит XML-CDR
+([`recovery_sql`](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/switch_core_sqldb.c#L3068-L3076)). Поэтому функции
+разбирают **текст** регулярными выражениями, а не через `xml`-тип:
+приведение `metadata::xml` сработает не всегда (невалидные/незакрытые
+сущности, экранирование `&`). Регэксп по `text` повторяет логику
+Tarantool-версии один-в-один.
+
+**1. Колонки.** Базовая таблица (ядро создаёт без PRIMARY KEY):
+`runtime_uuid, technology, profile_name, hostname, uuid, metadata`.
+Добавляем поля по типам из
+[`tarantool.conf.xml`](https://github.com/omnipbx/mod_tarantool/blob/main/conf/tarantool.conf.xml#L290-L293):
+
+```sql
+ALTER TABLE recovery ADD COLUMN IF NOT EXISTS takeover            integer     NOT NULL DEFAULT 1;
+ALTER TABLE recovery ADD COLUMN IF NOT EXISTS switchs_uuid        varchar(36) NOT NULL;
+ALTER TABLE recovery ADD COLUMN IF NOT EXISTS source_switchs_uuid varchar(36) NOT NULL;
+ALTER TABLE recovery ADD COLUMN IF NOT EXISTS source_local_ip     varchar(64) NOT NULL;
+```
+
+> `takeover` в спеке §4.2 — это `0` обычная строка / `1` заявка / `2`
+> отложенная. `DEFAULT 1` ставит новые строки сразу «заявленными»; если
+> авто-re-seed ядра должен давать обычные строки, используйте `DEFAULT 0`
+> (как `<addField value="0">` в Tarantool) либо сбрасывайте значение
+> в триггере/модуле.
+
+Опционально вместо `mod_tarantool` `<primaryKey>` (спек v2 §4.3 п.1):
+
+```sql
+CREATE UNIQUE INDEX IF NOT EXISTS recovery_uuid_hostname_uq ON recovery (uuid, hostname);
+```
+
+**2. Триггер `BEFORE INSERT`.** Значения берутся из `NEW.metadata` — это тот
+же `text` с XML-CDR, а канальные переменные `recovery_switchs_uuid` /
+`recovery_source_local_ip` лежат внутри его блока `<variables>` (их кладёт
+в метадату сессии модуль на источнике). Триггер разбирает метадату
+регулярками (как и SQL-функции ниже) и заполняет колонки. `BEFORE INSERT`
+выполняется до проверки `NOT NULL`, поэтому колонки могут быть `NOT NULL`
+без `DEFAULT`.
+
+Фрагмент `recovery.metadata` со стенда:
+
+```xml
+<variables>
+  ...
+  <recovery_switchs_uuid>01a06698-e948-7cae-a40c-7889ba000101</recovery_switchs_uuid>
+  <recovery_source_local_ip>192.168.92.102</recovery_source_local_ip>
+</variables>
+```
+
+```sql
+CREATE OR REPLACE FUNCTION recovery_defaults() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    vars text;
+BEGIN
+    vars := substring(NEW.metadata from '<variables>([\s\S]*?)</variables>');
+
+    IF vars IS NOT NULL THEN
+        NEW.switchs_uuid := COALESCE(
+            substring(vars from
+                '<recovery_switchs_uuid>\s*([^<]*?)\s*</recovery_switchs_uuid>'),
+            NEW.switchs_uuid);
+
+        NEW.source_switchs_uuid := COALESCE(
+            substring(vars from
+                '<recovery_switchs_uuid>\s*([^<]*?)\s*</recovery_switchs_uuid>'),
+            NEW.source_switchs_uuid);
+
+        NEW.source_local_ip := COALESCE(
+            substring(vars from
+                '<recovery_source_local_ip>\s*([^<]*?)\s*</recovery_source_local_ip>'),
+            NEW.source_local_ip);
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS recovery_defaults_bi ON recovery;
+CREATE TRIGGER recovery_defaults_bi
+BEFORE INSERT ON recovery
+FOR EACH ROW EXECUTE FUNCTION recovery_defaults();
+```
+
+Замечания:
+
+- GUC/`set_config` не нужны: обе переменные уже есть в `metadata`;
+- `switchs_uuid` и `source_switchs_uuid` заполняются одним и тем же
+  `recovery_switchs_uuid` (стандартная запись: оба равны узлу-источнику,
+  §4.2); claim позже перезапишет `switchs_uuid` на узел-исполнителя;
+- значения — UUID/IP без спецсимволов, поэтому url-encoding в metadata им
+  не мешает;
+- если метадата пустая/битая, колонки останутся `NULL` и при `NOT NULL`
+  вставка упадёт (осознанно: строка без владельца бесполезна).
+
+**3. SQL-функции (PL/pgSQL).** Имена — в нижнем регистре (PostgreSQL
+складывает неквотированные идентификаторы в нижний регистр), шаблоны
+`<queries>` вызывают `get_aleg_bond(...)`.
+
+```sql
+-- b-Leg uuid или NULL, если строка — вызываемый b-Leg.
+CREATE OR REPLACE FUNCTION get_aleg_bond(metadata text)
+RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    vars text;
+    bond text;
+    orig text;
+BEGIN
+    IF metadata IS NULL THEN RETURN NULL; END IF;
+
+    vars := substring(metadata from '<variables>([\s\S]*?)</variables>');
+    IF vars IS NULL THEN RETURN NULL; END IF;
+
+    -- только актуальный signal_bond
+    bond := substring(vars from '<signal_bond>([0-9a-fA-F-]+)</signal_bond>');
+    IF bond IS NOT NULL AND length(bond) <> 36 THEN bond := NULL; END IF;
+
+    orig := substring(vars from '<originator>([0-9a-fA-F-]+)</originator>');
+    IF orig IS NULL THEN
+        orig := substring(vars
+            from '<originating_leg_uuid>([0-9a-fA-F-]+)</originating_leg_uuid>');
+    END IF;
+
+    IF orig IS NOT NULL THEN
+        IF bond IS NOT NULL AND orig = bond THEN RETURN NULL; END IF;
+        IF bond IS NULL
+           AND position('<transfer_history>' in vars) = 0 THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+
+    RETURN COALESCE(bond, '');
+END;
+$$;
+
+-- Значение переменной tag из <variables>.
+CREATE OR REPLACE FUNCTION get_var_tag(metadata text, tag text)
+RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    vars text;
+BEGIN
+    IF metadata IS NULL OR tag IS NULL THEN RETURN NULL; END IF;
+
+    vars := substring(metadata from '<variables>([\s\S]*?)</variables>');
+    IF vars IS NULL THEN RETURN NULL; END IF;
+
+    RETURN substring(vars from ('<' || tag || '>\s*([^<]*?)\s*</' || tag || '>'));
+END;
+$$;
+```
+
+**4. SQL-шаблоны `<queries>`.** Шаблоны из
+[`handoff_takeover.conf.xml`](https://github.com/omnipbx/mod_handoff_takeover/blob/main/conf/handoff_takeover.conf.xml#L214) —
+обычный SQL: `${target}`, `${source}`, `${list}` и т.п. подставляет сам
+модуль, `get_aleg_bond()` теперь существует и в PostgreSQL, оконная
+функция `SUM(...) OVER (...)` поддерживается. Специфика Tarantool — это
+только `SEQSCAN`, который вставляет `mod_tarantool`; в тексте шаблонов его
+нет, поэтому менять их не нужно.
+
+**5. Тестовый запрос** (аналог §2.6.3, без `SEQSCAN`):
+
+```sql
+SELECT
+    a.uuid AS aleg_uuid,
+    get_var_tag(a.metadata, 'direction')    AS aleg_direction,
+    get_var_tag(a.metadata, 'sip_from_user') AS aleg_from,
+    get_var_tag(a.metadata, 'dialed_user')  AS aleg_to,
+    b.uuid AS bleg_uuid,
+    get_var_tag(b.metadata, 'direction')    AS bleg_direction,
+    get_var_tag(b.metadata, 'sip_to_user')  AS bleg_to
+FROM recovery AS a
+LEFT JOIN recovery AS b
+    ON get_aleg_bond(a.metadata) = b.uuid
+WHERE get_aleg_bond(a.metadata) IS NOT NULL;
+```
+
+Проверено на данных стенда
+[`handoff_takeover__node02__table_recovery.log`]:
+`metadata` — многокилобайтный XML-CDR, поля `takeover/switchs_uuid/
+source_switchs_uuid` присутствуют, `takeover=0`, `switchs_uuid =
+source_switchs_uuid = <узел>`.
 
 ---
 
