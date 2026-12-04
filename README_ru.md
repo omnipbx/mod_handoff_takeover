@@ -613,6 +613,19 @@ WHERE get_aleg_bond(a.metadata) IS NOT NULL;
 source_switchs_uuid` присутствуют, `takeover=0`, `switchs_uuid =
 source_switchs_uuid = <узел>`.
 
+**6. Dialplan FreeSWITCH**
+
+```xml
+<extension name="recovery">
+   <condition>
+     <action application="set" data="recovery_switchs_uuid=$${switchs_uuid}"/>
+     <action application="set" data="recovery_source_local_ip=$${source_local_ip}"/>
+     <action application="export" data="recovery_switchs_uuid=$${switchs_uuid}"/>
+     <action application="export" data="recovery_source_local_ip=$${source_local_ip}"/>
+   </condition>
+</extension>
+```
+
 ---
 
 ## 3. Состав модуля
