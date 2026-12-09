@@ -107,6 +107,22 @@
 
   <profiles>
     <!--
+      restore-point="disable|clone-of|re-bridge|clone-of,re-bridge" (mandatory;
+      mod_handoff_takeover__restore_point.md). For a row whose first <callflow>
+      was NOT bridged (bridged_time == 0) the module can resume the dialplan at
+      a later application instead of replaying the whole <extension>:
+        disable    - the restore-point step is off (default for old configs);
+        clone-of   - clone the first <callflow> (the clone always drops
+                     origination/originatee) and trim the clone's <extension>
+                     to the LAST HT-RESTORE-POINT=true marker ABOVE the
+                     last_executed boundary;
+        re-bridge  - drop origination/originatee in the first <callflow>;
+        clone-of,re-bridge - both.
+      The anchor is an <application app_name="set" app_data="HT-RESTORE-POINT=true">
+      located above the application marked last_executed="true"; the value MUST
+      be exactly "true". No last_executed boundary -> no anchor.
+    -->
+    <!--
       allow-record-route="true|false" (default false) lets a profile carry
       sessions whose metadata has sip_invite_record_route set (a proxy such as
       Kamailio/OpenSIPS sits in the signalling path). By default such a session
@@ -117,7 +133,8 @@
     -->
     <!-- outbound (b-leg): the source Via is saved as sip_recover_via and
          reused in the recovery INVITE, leaking the source node address. -->
-    <profile name="internal" direction="outbound" allow-record-route="false">
+    <profile name="internal" direction="outbound" allow-record-route="false"
+             restore-point="disable">
       <removes>
         <remove name="sip_recover_via"/>
       </removes>
@@ -174,7 +191,8 @@
     <!-- inbound (a-leg): Via is rebuilt from the local profile, so the
          default policy needs no rules. Keep the block so operators have a
          place for inbound-specific rewrites. -->
-    <profile name="internal" direction="inbound">
+    <profile name="internal" direction="inbound" allow-record-route="false"
+             restore-point="clone-of,re-bridge">
 
       <adds>
         <!-- url-encode defaults to true (see the outbound profile above). -->

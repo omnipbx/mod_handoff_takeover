@@ -96,6 +96,17 @@ typedef struct ht_profile_rules {
 	 * true: the row is migrated as is (the proxy stays in the path).
 	 */
 	switch_bool_t allow_record_route;
+	/*
+	 * <profile ... restore-point="disable|clone-of|re-bridge|clone-of,re-bridge">
+	 * (mod_handoff_takeover__restore_point.md). Independent flags:
+	 *   clone_of  -- clone the first callflow (the clone always drops
+	 *                origination/originatee);
+	 *   re_bridge -- drop origination/originatee in the first callflow.
+	 * Both false (or "disable", or the attribute absent) -> the restore-point
+	 * step is off.
+	 */
+	switch_bool_t clone_of;
+	switch_bool_t re_bridge;
 	ht_rule_t *renames;			/* <renames> (runs first, spec v2 7.8.9) */
 	ht_rule_t *vars;
 	ht_rule_t *adds;
@@ -157,6 +168,7 @@ typedef struct ht_config {
 	char sql_mode[HT_SQL_MODE_LEN];
 	long mtime;
 	long size;
+	uint32_t generation;		/* bumped on every successful swap; 1 at load */
 	switch_bool_t loaded;
 	switch_bool_t xml_synced;
 	char path[1024];
@@ -189,6 +201,14 @@ void ht_config_release(const ht_config_t *cfg);
  * SWITCH_STATUS_FALSE is returned. *changed reports mtime/size difference.
  */
 switch_status_t ht_config_reload(char *err, switch_size_t errlen, switch_bool_t *changed);
+
+/*
+ * Render the effective restore-point tokens of a profile into buf
+ * ("clone-of,re-bridge" | "clone-of" | "re-bridge" | "disable").
+ * Returns buf (never NULL when buf/len are valid).
+ */
+const char *ht_config_restore_point_str(const ht_profile_rules_t *pr,
+										char *buf, switch_size_t len);
 
 /* Rule block lookup; both arguments are case-sensitive (spec v2 7.8.2). */
 const ht_profile_rules_t *ht_config_find(const ht_config_t *cfg,

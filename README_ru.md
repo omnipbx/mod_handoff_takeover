@@ -990,31 +990,34 @@ source по каждому чанку (`result=ok`); target ретранслир
 `schema-version` есть у всех событий: он добавляется централизованно
 (`ht_event_create()` локально, `ht_esl_event_create()` для удалённого события).
 
-| Заголовок | takeover_done | takeover_failed | recovery_aborted | sessions_purge (запрос) | sessions_purge_done (ack) | source_unreachable |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `schema-version` (строка) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `result` (строка) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` |
-| `reason` (строка) | — | — | ✓ | — | — | ✓ |
-| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — |
-| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — |
-| `claimed` (число) | ✓ | — | — | — | — | — |
-| `recovered` (число) | ✓ | — | — | — | — | — |
-| `verified` (число) | ✓ | ✓ | — | — | — | — |
-| `failed` (число) | ✓ | ✓ | — | — | ✓ | — |
-| `cleaned` (число) | — | — | — | — | ✓ | — |
-| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — |
-| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — |
-| `duration-ms` (число) | ✓ | — | — | — | — | — |
-| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
-| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
-| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ |
-| `chunk-index` (число) | — | — | — | ✓ | ✓ | — |
-| `chunk-total` (число) | — | — | — | ✓ | ✓ | — |
-| `host` (строка) | — | — | — | — | — | ✓ |
-| `requested` (число) | — | — | — | — | — | ✓ |
-| `event` (строка) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) |
+| Заголовок | takeover_done | takeover_failed | recovery_aborted | sessions_purge (запрос) | sessions_purge_done (ack) | source_unreachable | config_reload |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (строка) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `result` (строка) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` | `ok`/`failed` |
+| `reason` (строка) | — | — | ✓ | — | — | ✓ | — |
+| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — | — |
+| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — | — |
+| `claimed` (число) | ✓ | — | — | — | — | — | — |
+| `recovered` (число) | ✓ | — | — | — | — | — | — |
+| `verified` (число) | ✓ | ✓ | — | — | — | — | — |
+| `failed` (число) | ✓ | ✓ | — | — | ✓ | — | — |
+| `cleaned` (число) | — | — | — | — | ✓ | — | — |
+| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — | — |
+| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — | — |
+| `duration-ms` (число) | ✓ | — | — | — | — | — | — |
+| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ | — |
+| `chunk-index` (число) | — | — | — | ✓ | ✓ | — | — |
+| `chunk-total` (число) | — | — | — | ✓ | ✓ | — | — |
+| `host` (строка) | — | — | — | — | — | ✓ | — |
+| `requested` (число) | — | — | — | — | — | ✓ | — |
+| `event` (строка) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) | — |
+| `generation` (число) | — | — | — | — | — | — | ✓ |
+| `profiles` (число) | — | — | — | — | — | — | ✓ |
+| `changed` (строка) | — | — | — | — | — | — | ✓ (`true`/`false`) |
 
 ¹ только при `ack-lists="true"` (по умолчанию, §6.3). При `false` списки не
 передаются, остаются числовые `cleaned`/`failed`.
@@ -1055,7 +1058,8 @@ source по каждому чанку (`result=ok`); target ретранслир
 [`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` (чанки) —
 [`ht_esl_sessions_purge_batch()`](ht_esl.c:691); `sessions_purge_done` —
 [`ht_fire_purge_done()`](ht_recover.c:1171) и [`ht_purge_fire_done()`](ht_purge.c:528);
-`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221).
+`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221);
+`config_reload` — [`ht_api_fire_config_reload()`](ht_api.c:411).
 
 #### 5.5.8. `handoff_takeover::source_unreachable`
 
@@ -1081,6 +1085,29 @@ source по каждому чанку (`result=ok`); target ретранслир
 остаётся один.
 
 Подписка: `event plain CUSTOM handoff_takeover::source_unreachable`.
+
+#### 5.5.9. `handoff_takeover::config_reload`
+
+Фаерится после каждой попытки `handoff_takeover reload`, чтобы инсталлятор мог
+видеть, применился ли конфиг модуля и какое поколение сейчас активно. Не зависит
+от `reloadxml`.
+
+| Заголовок | Смысл |
+|---|---|
+| `schema-version` | версия схемы события (`1`) |
+| `result` | `ok` — конфиг применён; `failed` — ошибка парсинга/валидации, прежний конфиг сохранён |
+| `generation` | монотонно растущее поколение конфига (`0` при ошибке) |
+| `profiles` | число блоков `<profile>` в применённом конфиге (`0` при ошибке) |
+| `changed` | `true`/`false` — mtime/size файла модуля отличались от прошлой загрузки |
+
+Вывод команды это дублирует: `+OK configuration reloaded (generation=N, ...)`,
+затем по строке `profile <name>/<direction> restore-point=<...> allow-record-route=<true|false>`
+на каждый профиль (эффективные `clone-of`/`re-bridge`/`disable` и политика
+record-route), и в конце всегда `xml_reload: ok|warning` — ядровый
+`switch_xml_reload()` теперь вызывается на **каждом** reload, чтобы вся иерархия
+`freeswitch.xml` оставалась согласованной.
+
+Подписка: `event plain CUSTOM handoff_takeover::config_reload`.
 
 ---
 
@@ -1162,6 +1189,62 @@ source по каждому чанку (`result=ok`); target ретранслир
 
 `recovery.metadata` — CDR-носитель: `<adds>` — единственный способ пронести
 CDR-поле, которого нет в metadata; `<removes>` — разрушающая операция.
+
+### 6.1.1. Точка восстановления (`restore-point` на `<profile>`)
+
+Для переносимой строки, у которой ПЕРВЫЙ `<callflow>` не был смостован
+(`bridged_time == 0`), модуль может продолжить dialplan с более позднего
+приложения, а не проигрывать весь `<extension>` (приветствия, `answer`, `set`,
+`hash`, ...). Это шаг точки восстановления
+([`mod_handoff_takeover__restore_point.md`](../../promts/HANDOFF/mod_handoff_takeover__restore_point.md)).
+
+Суть: recovery всегда начинает исполнять первый `<callflow>` с самой головы его
+`<extension>`, поэтому звонок, уже прошедший `answer` и приветствия, после
+переноса проиграет их заново. Точка восстановления помечает приложение внутри
+extension; модуль урезает extension до этого маркера, и восстановленная сессия
+продолжается с него. `clone-of` делает это, клонируя первый `<callflow>` в
+урезанную копию, которая ставится первой; `re-bridge` — резервный режим на
+случай, когда маркер точки восстановления применить не удалось: extension
+остаётся нетронутым, но снимается связь моста, и звонок пересбрасывается
+(re-bridge), а не продолжается.
+
+Включается на профиле (атрибут обязательный):
+
+```xml
+<profile name="internal" direction="inbound"
+         restore-point="disable|clone-of|re-bridge|clone-of,re-bridge">
+```
+
+| Значение | clone_of | re_bridge | Действие |
+|---|:---:|:---:|---|
+| `disable` (или нет атрибута) | — | — | шаг выключен |
+| `clone-of` | ✓ | — | продолжение с точки восстановления: клонировать первый `<callflow>` в урезанную копию (до маркера включительно), поставить её первой; клон всегда без `origination`/`originatee` (т.е. пересброшен) |
+| `re-bridge` | — | ✓ | удалить `origination`/`originatee` в первом `<callflow>`, когда валидация точки восстановления не проходит (нет маркера / маркер невалиден) |
+| `clone-of,re-bridge` | ✓ | ✓ | оба |
+
+Якорь — ПОСЛЕДНЕЕ
+`<application app_name="set" app_data="HT-RESTORE-POINT=true">`, находящееся
+ВЫШЕ границы `last_executed="true"`, в `<extension>` первого callflow; значение
+обязано быть ровно `true` (регистронезависимо). Ядро помечает курсор исполнения
+атрибутом `last_executed="true"`, поэтому маркер на границе или ниже неё
+игнорируется (его время ещё не пришло); если границы нет вовсе — якорь невалиден
+и шаг не применяется. Всё до якоря удаляется, сам якорь остаётся. Неизвестные
+токены → WARNING и игнор; `disable` имеет приоритет.
+
+При срабатывании шаг также удаляет `signal_bond`/`originate_signal_bond`
+(и `bridge_to`/`last_bridge_to`) из `<variables>` — иначе ядро выставит
+`CF_RECOVERING_BRIDGE` и extension не исполнится. При `clone-of` клон ставится
+ПЕРВЫМ среди `<callflow>`, несёт `clone-of` = `unique-id` оригинала и
+`profile_index = оригинал.profile_index + 1`. Строка с `bridged_time > 0` не
+меняется (штатный re-bridge).
+
+Независимо от этого шага, штатный dialplan `sofia recover` обычно содержит
+`<action application="set" data="recovery_skip_announcement_type_applications=true"/>`.
+Эта переменная ядра заставляет recovery пропускать приложения-объявления в
+восстанавливаемом extension — `<action application="speak" .../>`,
+`<action application="playback" .../>`, `<action application="gentones" .../>`
+и `<action application="say" .../>`. Она дополняет точку восстановления:
+подавляет повторный проигрыш подсказок даже без маркера.
 
 ### 6.2. Секция `<queries>` (внешний SQL)
 

@@ -918,6 +918,259 @@ void ht_recover_apply_rules(switch_xml_t variables, const ht_profile_rules_t *ru
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* Restore point (mod_handoff_takeover__restore_point.md)             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Recovery reads only the FIRST <callflow> and executes its <extension> from
+ * the head, so the only way to resume at a later application is to physically
+ * drop the earlier ones. These helpers run when the profile enables
+ * restore-point and the first callflow was NOT bridged (bridged_time == 0):
+ * they neutralise the stale bridge signal, optionally clone the callflow
+ * (keeping the original CDR history) and trim the extension to the LAST
+ * HT-RESTORE-POINT=true marker ABOVE the last_executed boundary.
+ */
+
+/* bridged_time of the FIRST callflow is "0" (the call was not bridged). */
+static switch_bool_t ht_meta_bridged_time_zero(switch_xml_t cdr)
+{
+	switch_xml_t cf, times;
+	const char *bt;
+
+	if (!(cf = switch_xml_child(cdr, "callflow"))) {
+		return SWITCH_FALSE;
+	}
+
+	if (!(times = switch_xml_child(cf, "times"))) {
+		return SWITCH_FALSE;
+	}
+
+	bt = switch_xml_txt(switch_xml_child(times, "bridged_time"));
+
+	return (!zstr(bt) && !strcmp(bt, "0")) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* Remove <origination>/<originatee> from the caller_profile of `callflow`. */
+static switch_bool_t ht_meta_re_bridge(switch_xml_t callflow)
+{
+	switch_xml_t cp, x;
+	switch_bool_t done = SWITCH_FALSE;
+
+	if (!callflow || !(cp = switch_xml_child(callflow, "caller_profile"))) {
+		return SWITCH_FALSE;
+	}
+
+	while ((x = switch_xml_child(cp, "origination"))) {
+		switch_xml_remove(x);
+		done = SWITCH_TRUE;
+	}
+
+	while ((x = switch_xml_child(cp, "originatee"))) {
+		switch_xml_remove(x);
+		done = SWITCH_TRUE;
+	}
+
+	return done;
+}
+
+/*
+ * Drop the stale bridge signal so the core does not set CF_RECOVERING_BRIDGE
+ * on a row whose bridged_time is 0: switch_channel_get_partner_uuid() reads
+ * signal_bond/originate_signal_bond. <variables> is shared by the whole CDR.
+ */
+static void ht_meta_remove_bond_vars(switch_xml_t cdr)
+{
+	static const char *const names[] = {
+		"signal_bond",
+		"originate_signal_bond",
+		"bridge_to",
+		"last_bridge_to",
+		NULL
+	};
+	switch_xml_t variables;
+	int i;
+
+	if (!(variables = switch_xml_child(cdr, "variables"))) {
+		return;
+	}
+
+	for (i = 0; names[i]; i++) {
+		switch_xml_t x;
+
+		while ((x = switch_xml_child(variables, names[i]))) {
+			switch_xml_remove(x);
+		}
+	}
+}
+
+/*
+ * The LAST <application app_name="set" app_data="HT-RESTORE-POINT=true"> that
+ * sits ABOVE the last_executed boundary. The core marks the current execution
+ * cursor with last_executed="true" (switch_ivr.c); everything at or below it
+ * has not run yet, so a marker below the boundary is ignored ("its time has
+ * not come"). Only the value "true" (case-insensitive) is a marker. If the
+ * boundary is absent, the anchor is invalid (NULL) and the step is not applied.
+ */
+static switch_xml_t ht_meta_last_anchor(switch_xml_t ext)
+{
+	switch_xml_t ap, last = NULL;
+	const size_t mlen = sizeof(HT_META_RESTORE_POINT) - 1;
+	switch_bool_t have_boundary = SWITCH_FALSE;
+
+	for (ap = switch_xml_child(ext, "application"); ap; ap = ap->next) {
+		const char *app = switch_xml_attr(ap, "app_name");
+		const char *data = switch_xml_attr(ap, "app_data");
+		const char *le = switch_xml_attr(ap, "last_executed");
+
+		/* boundary: the current execution cursor; do not search below it */
+		if (!zstr(le) && !strcasecmp(le, "true")) {
+			have_boundary = SWITCH_TRUE;
+			break;
+		}
+
+		if (zstr(app) || strcasecmp(app, "set") || zstr(data)) {
+			continue;
+		}
+
+		if (strncasecmp(data, HT_META_RESTORE_POINT, mlen) || data[mlen] != '=') {
+			continue;
+		}
+
+		if (!strcasecmp(data + mlen + 1, "true")) {
+			last = ap;
+		}
+	}
+
+	return have_boundary ? last : NULL;
+}
+
+/* profile_index attr with a fallback (1) and a WARNING when unusable. */
+static int ht_meta_profile_index(switch_xml_t callflow, const char *uuid)
+{
+	const char *v = switch_xml_attr(callflow, "profile_index");
+	int val;
+
+	if (zstr(v)) {
+		HT_DEBUG("handoff_takeover: uuid=%s callflow has no profile_index, using 1\n", uuid);
+		return 1;
+	}
+
+	val = atoi(v);
+
+	if (val <= 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: uuid=%s callflow profile_index='%s' is not a "
+						  "number, using 1\n", uuid, v);
+		return 1;
+	}
+
+	return val;
+}
+
+/*
+ * Clone the first callflow and place the clone FIRST (recovery reads the first
+ * <callflow> by position, not by profile_index). The clone keeps the trimmed
+ * extension and always drops origination/originatee. Returns TRUE when the
+ * clone was built and inserted.
+ */
+static switch_bool_t ht_meta_clone_of(switch_xml_t cdr, const char *uuid,
+									  struct ht_pass_seen *seen)
+{
+	switch_xml_t cf, ext, clone, cext, canchor, ap;
+	char orig_uid[SWITCH_UUID_FORMATTED_LENGTH + 1] = "";
+	char new_uid[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	char idx[16];
+	switch_size_t off;
+
+	if (!(cf = switch_xml_child(cdr, "callflow"))) {
+		return SWITCH_FALSE;
+	}
+
+	if (!(ext = switch_xml_child(cf, "extension"))) {
+		return SWITCH_FALSE;
+	}
+
+	if (!ht_meta_last_anchor(ext)) {
+		char key[HT_UUID_LEN + 32];
+
+		switch_snprintf(key, sizeof(key), "A/%s", uuid);
+
+		if (ht_pass_first(seen, key)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: uuid=%s: restore-point marker '%s=true' "
+							  "not found above the last_executed boundary in the first "
+							  "callflow, step skipped\n",
+							  uuid, HT_META_RESTORE_POINT);
+		}
+
+		return SWITCH_FALSE;
+	}
+
+	/* unique-id of the original, for the cosmetic clone-of attribute */
+	{
+		const char *uid = switch_xml_attr(cf, "unique-id");
+		switch_xml_t cp;
+
+		if (zstr(uid) && (cp = switch_xml_child(cf, "caller_profile"))) {
+			uid = switch_xml_txt(switch_xml_child(cp, "uuid"));
+		}
+
+		switch_copy_string(orig_uid, switch_str_nil(uid), sizeof(orig_uid));
+	}
+
+	if (!(clone = switch_xml_dup(cf))) {
+		return SWITCH_FALSE;
+	}
+
+	cext = switch_xml_child(clone, "extension");
+	canchor = cext ? ht_meta_last_anchor(cext) : NULL;
+
+	if (!cext || !canchor) {
+		switch_xml_free(clone);
+		return SWITCH_FALSE;
+	}
+
+	/* drop every application before the last marker (keep the marker) */
+	while ((ap = switch_xml_child(cext, "application")) && ap != canchor) {
+		switch_xml_remove(ap);
+	}
+
+	/* the clone never carries a bridge history */
+	ht_meta_re_bridge(clone);
+
+	switch_uuid_str(new_uid, sizeof(new_uid));
+	switch_xml_set_attr_d(clone, "unique-id", new_uid);
+
+	if (!zstr(orig_uid)) {
+		switch_xml_set_attr_d(clone, "clone-of", orig_uid);
+	}
+
+	switch_snprintf(idx, sizeof(idx), "%d", ht_meta_profile_index(cf, uuid) + 1);
+	switch_xml_set_attr_d(clone, "profile_index", idx);
+
+	/*
+	 * Insert the clone before the original. switch_xml_insert() orders by
+	 * `off`; use off-1 (or bump the original off 0 -> 1 first) so the clone is
+	 * the first <callflow> even when there is no <app_log> to separate it.
+	 */
+	off = cf->off;
+
+	if (off == 0) {
+		cf->off = 1;
+		off = 0;
+	} else {
+		off = off - 1;
+	}
+
+	switch_xml_insert(clone, cdr, off);
+
+	HT_DEBUG("handoff_takeover: uuid=%s: restore-point clone %s (clone-of=%s)\n",
+			 uuid, new_uid, zstr(orig_uid) ? "(none)" : orig_uid);
+
+	return SWITCH_TRUE;
+}
+
 /*
 	* Rewrites recovery.metadata before the recovery pass.
  *
@@ -1121,6 +1374,23 @@ static switch_status_t ht_rewrite_metadata(char *meta,
 	} else {
 		/* spec v2 7.8.9: renames -> variables -> removes -> adds */
 		ht_recover_apply_rules(variables, rules, rctx, profile_column, direction);
+	}
+
+	/*
+		* Restore point (mod_handoff_takeover__restore_point.md): only for a
+		* non-bridged first callflow. clone_of clones it (keeping the original CDR
+		* history) and always drops origination/originatee; re_bridge drops them in
+		* the first callflow. The stale bridge signal is removed so the core does
+		* not set CF_RECOVERING_BRIDGE and actually executes the extension.
+		*/
+	if (rules && (rules->clone_of || rules->re_bridge) && ht_meta_bridged_time_zero(cdr)) {
+		ht_meta_remove_bond_vars(cdr);
+
+		if (rules->clone_of && ht_meta_clone_of(cdr, rctx->uuid, seen)) {
+			ht_meta_re_bridge(switch_xml_child(cdr, "callflow"));
+		} else if (rules->re_bridge) {
+			ht_meta_re_bridge(switch_xml_child(cdr, "callflow"));
+		}
 	}
 
 	if (!(xml_text = switch_xml_toxml_nolock(cdr, SWITCH_FALSE))) {

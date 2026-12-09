@@ -997,31 +997,34 @@ A map for installers and ESL consumers: which header each
 `schema-version` is present on every event: it is added centrally
 (`ht_event_create()` locally, `ht_esl_event_create()` for the remote event).
 
-| Header | takeover_done | takeover_failed | recovery_aborted | sessions_purge (request) | sessions_purge_done (ack) | source_unreachable |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `schema-version` (string) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `result` (string) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` |
-| `reason` (string) | — | — | ✓ | — | — | ✓ |
-| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — |
-| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — |
-| `claimed` (number) | ✓ | — | — | — | — | — |
-| `recovered` (number) | ✓ | — | — | — | — | — |
-| `verified` (number) | ✓ | ✓ | — | — | — | — |
-| `failed` (number) | ✓ | ✓ | — | — | ✓ | — |
-| `cleaned` (number) | — | — | — | — | ✓ | — |
-| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — |
-| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — |
-| `duration-ms` (number) | ✓ | — | — | — | — | — |
-| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
-| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — |
-| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ |
-| `chunk-index` (number) | — | — | — | ✓ | ✓ | — |
-| `chunk-total` (number) | — | — | — | ✓ | ✓ | — |
-| `host` (string) | — | — | — | — | — | ✓ |
-| `requested` (number) | — | — | — | — | — | ✓ |
-| `event` (string) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) |
+| Header | takeover_done | takeover_failed | recovery_aborted | sessions_purge (request) | sessions_purge_done (ack) | source_unreachable | config_reload |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (string) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `result` (string) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` | `ok`/`failed` |
+| `reason` (string) | — | — | ✓ | — | — | ✓ | — |
+| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — | — |
+| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — | — |
+| `claimed` (number) | ✓ | — | — | — | — | — | — |
+| `recovered` (number) | ✓ | — | — | — | — | — | — |
+| `verified` (number) | ✓ | ✓ | — | — | — | — | — |
+| `failed` (number) | ✓ | ✓ | — | — | ✓ | — | — |
+| `cleaned` (number) | — | — | — | — | ✓ | — | — |
+| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — | — |
+| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — | — |
+| `duration-ms` (number) | ✓ | — | — | — | — | — | — |
+| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ | — |
+| `chunk-index` (number) | — | — | — | ✓ | ✓ | — | — |
+| `chunk-total` (number) | — | — | — | ✓ | ✓ | — | — |
+| `host` (string) | — | — | — | — | — | ✓ | — |
+| `requested` (number) | — | — | — | — | — | ✓ | — |
+| `event` (string) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) | — |
+| `generation` (number) | — | — | — | — | — | — | ✓ |
+| `profiles` (number) | — | — | — | — | — | — | ✓ |
+| `changed` (string) | — | — | — | — | — | — | ✓ (`true`/`false`) |
 
 ¹ only with `ack-lists="true"` (default, §6.3). With `false` the lists are
 omitted and only the numeric `cleaned`/`failed` counters remain.
@@ -1062,7 +1065,8 @@ Where they are produced: `takeover_done`/`takeover_failed` —
 [`ht_recovery_recover.c`](ht_recovery_recover.c:111); `sessions_purge` (chunks) —
 [`ht_esl_sessions_purge_batch()`](ht_esl.c:691); `sessions_purge_done` —
 [`ht_fire_purge_done()`](ht_recover.c:1171) and [`ht_purge_fire_done()`](ht_purge.c:528);
-`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221).
+`source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221);
+`config_reload` — [`ht_api_fire_config_reload()`](ht_api.c:411).
 
 #### 5.5.8. `handoff_takeover::source_unreachable`
 
@@ -1088,6 +1092,29 @@ completes the remaining chunks synthetically, but the "source unreachable"
 signal stays single.
 
 Subscription: `event plain CUSTOM handoff_takeover::source_unreachable`.
+
+#### 5.5.9. `handoff_takeover::config_reload`
+
+Fired after every `handoff_takeover reload` attempt, so an installer can observe
+whether the module configuration was applied and which generation is now live.
+It is independent of `reloadxml`.
+
+| Header | Meaning |
+|---|---|
+| `schema-version` | event schema version (`1`) |
+| `result` | `ok` — config swapped; `failed` — parse/validation error, previous config kept |
+| `generation` | monotonically increasing config generation (`0` on failure) |
+| `profiles` | number of `<profile>` blocks in the newly applied config (`0` on failure) |
+| `changed` | `true`/`false` — the module file's mtime/size differed from the previous load |
+
+The command output mirrors this: `+OK configuration reloaded (generation=N, ...)`,
+then one `profile <name>/<direction> restore-point=<...> allow-record-route=<true|false>`
+line per profile (the effective `clone-of`/`re-bridge`/`disable` and the
+record-route policy), and it always ends with `xml_reload: ok|warning` — the core
+`switch_xml_reload()` now runs on **every** reload so the whole `freeswitch.xml`
+hierarchy stays consistent.
+
+Subscription: `event plain CUSTOM handoff_takeover::config_reload`.
 
 ---
 
@@ -1169,6 +1196,62 @@ Name rules (spec §7.8.7):
 
 `recovery.metadata` is the CDR carrier: `<adds>` is the only way to carry a CDR
 field that is not in metadata; `<removes>` is a destructive operation.
+
+### 6.1.1. Restore point (`restore-point` on `<profile>`)
+
+For a migrated row whose FIRST `<callflow>` was not bridged
+(`bridged_time == 0`), the module can resume the dialplan at a later
+application instead of replaying the whole `<extension>` (greetings, `answer`,
+`set`, `hash`, ...). This is the restore-point step
+([`mod_handoff_takeover__restore_point.md`](../../promts/HANDOFF/mod_handoff_takeover__restore_point.md)).
+
+The essence: recovery always starts executing the first `<callflow>` from the
+very top of its `<extension>`, so a call that was already past `answer` and the
+greetings would replay them after the handover. The restore-point marks an
+application inside the extension; the module trims the extension down to that
+marker so the resumed session continues from there. `clone-of` performs this by
+cloning the first `<callflow>` into a trimmed copy placed first, while
+`re-bridge` is the fallback used when a restore-point marker cannot be applied —
+it leaves the extension intact but drops the bridge bond so the call is
+re-bridged instead of resumed.
+
+Enable it per profile (the attribute is mandatory):
+
+```xml
+<profile name="internal" direction="inbound"
+         restore-point="disable|clone-of|re-bridge|clone-of,re-bridge">
+```
+
+| Value | clone_of | re_bridge | Effect |
+|---|:---:|:---:|---|
+| `disable` (or absent) | — | — | step off |
+| `clone-of` | ✓ | — | resume from the restore point: clone the first `<callflow>` into a trimmed copy (up to and including the marker) placed first; the clone always drops `origination`/`originatee` (i.e. is re-bridged) |
+| `re-bridge` | — | ✓ | drop `origination`/`originatee` in the first `<callflow>` when the restore-point validation does not pass (no marker / invalid marker) |
+| `clone-of,re-bridge` | ✓ | ✓ | both |
+
+Anchor: the LAST `<application app_name="set" app_data="HT-RESTORE-POINT=true">`
+that lies ABOVE the `last_executed="true"` boundary in the first callflow's
+`<extension>`; the value MUST be exactly `true` (case-insensitive). The core
+marks its current execution cursor with `last_executed="true"`, so a marker at
+or below that boundary is ignored (its time has not come); if no boundary is
+present at all, the anchor is invalid and the step is not applied. Everything
+before the anchor is removed; the anchor itself is kept. Unknown tokens produce
+a WARNING and are ignored; `disable` has priority.
+
+When the step runs it also drops `signal_bond`/`originate_signal_bond` (and
+`bridge_to`/`last_bridge_to`) from `<variables>` — otherwise the core sets
+`CF_RECOVERING_BRIDGE` and the extension is not executed. With `clone-of` the
+clone is placed FIRST among `<callflow>`, carries `clone-of` = the original
+`unique-id` and `profile_index = original.profile_index + 1`. A row with
+`bridged_time > 0` is left untouched (normal re-bridge).
+
+Independently of this step, the stock `sofia recover` dialplan usually contains
+`<action application="set" data="recovery_skip_announcement_type_applications=true"/>`.
+That core variable makes recovery skip announcement-type applications in the
+resumed extension — `<action application="speak" .../>`,
+`<action application="playback" .../>`, `<action application="gentones" .../>`
+and `<action application="say" .../>`. It complements the restore-point: it
+suppresses re-played prompts even without a marker.
 
 ### 6.2. `<queries>` section (external SQL)
 

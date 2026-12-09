@@ -619,6 +619,89 @@ static switch_status_t ht_rule_from_xml(ht_profile_rules_t *pr, ht_rule_kind_t k
 	return SWITCH_STATUS_SUCCESS;
 }
 
+/*
+ * restore-point="disable|clone-of|re-bridge|clone-of,re-bridge"
+ * (mod_handoff_takeover__restore_point.md). The tokens are independent:
+ *   clone-of  -> clone the first callflow;
+ *   re-bridge -> drop origination/originatee in the first callflow.
+ * Unknown tokens are ignored with a WARNING; "disable" (or a missing
+ * attribute) turns both flags off. The attribute is mandatory, so its
+ * absence is reported once per profile at load.
+ */
+static void ht_conf_parse_restore_point(const char *value, ht_profile_rules_t *pr,
+										const char *name, const char *direction)
+{
+	char *buf;
+	char *argv[8];
+	unsigned int n, i;
+	switch_bool_t disable = SWITCH_FALSE, other = SWITCH_FALSE;
+
+	pr->clone_of = SWITCH_FALSE;
+	pr->re_bridge = SWITCH_FALSE;
+
+	if (!value) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+						  "handoff_takeover: %s: profile '%s/%s': restore-point is "
+						  "mandatory (disable|clone-of|re-bridge); the restore-point "
+						  "step is off\n", HT_CONF_NAME, name, direction);
+		return;
+	}
+
+	if (!(buf = ht_conf_strdup(value))) {
+		return;
+	}
+
+	n = switch_separate_string(buf, ',', argv, 8);
+
+	for (i = 0; i < n; i++) {
+		char *p = argv[i];
+		char *e;
+
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+
+		e = p + strlen(p);
+
+		while (e > p && (e[-1] == ' ' || e[-1] == '\t')) {
+			*--e = '\0';
+		}
+
+		if (!*p) {
+			continue;
+		}
+
+		if (!strcasecmp(p, "clone-of")) {
+			pr->clone_of = SWITCH_TRUE;
+			other = SWITCH_TRUE;
+		} else if (!strcasecmp(p, "re-bridge")) {
+			pr->re_bridge = SWITCH_TRUE;
+			other = SWITCH_TRUE;
+		} else if (!strcasecmp(p, "disable")) {
+			disable = SWITCH_TRUE;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: %s: profile '%s/%s': unknown "
+							  "restore-point token '%s', ignored\n",
+							  HT_CONF_NAME, name, direction, p);
+		}
+	}
+
+	if (disable) {
+		pr->clone_of = SWITCH_FALSE;
+		pr->re_bridge = SWITCH_FALSE;
+
+		if (other) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "handoff_takeover: %s: profile '%s/%s': restore-point "
+							  "'disable' has priority, the restore-point step is off\n",
+							  HT_CONF_NAME, name, direction);
+		}
+	}
+
+	free(buf);
+}
+
 static switch_status_t ht_profile_from_xml(ht_config_t *cfg, switch_xml_t node,
 										   char *err, switch_size_t errlen)
 {
@@ -670,6 +753,8 @@ static switch_status_t ht_profile_from_xml(ht_config_t *cfg, switch_xml_t node,
 	 */
 	pr->allow_record_route = switch_true(switch_xml_attr(node, "allow-record-route"))
 		? SWITCH_TRUE : SWITCH_FALSE;
+
+	ht_conf_parse_restore_point(switch_xml_attr(node, "restore-point"), pr, name, direction);
 
 	if (!cfg->profiles) {
 		cfg->profiles = pr;
@@ -1346,6 +1431,8 @@ switch_status_t ht_config_init(switch_memory_pool_t *pool)
 						  cfg->error);
 	}
 
+	cfg->generation = 1;
+
 	ht_cfg_current = cfg;
 
 	return SWITCH_STATUS_SUCCESS;
@@ -1418,6 +1505,8 @@ switch_status_t ht_config_reload(char *err, switch_size_t errlen, switch_bool_t 
 		*changed = (!old || old->mtime != fresh->mtime || old->size != fresh->size)
 			? SWITCH_TRUE : SWITCH_FALSE;
 	}
+
+	fresh->generation = (old ? old->generation : 0) + 1;
 
 	ht_cfg_current = fresh;
 
@@ -1496,6 +1585,26 @@ const ht_profile_rules_t *ht_config_find(const ht_config_t *cfg,
 	}
 
 	return NULL;
+}
+
+const char *ht_config_restore_point_str(const ht_profile_rules_t *pr,
+										char *buf, switch_size_t len)
+{
+	if (!buf || !len) {
+		return "";
+	}
+
+	if (pr && pr->clone_of && pr->re_bridge) {
+		switch_copy_string(buf, "clone-of,re-bridge", len);
+	} else if (pr && pr->clone_of) {
+		switch_copy_string(buf, "clone-of", len);
+	} else if (pr && pr->re_bridge) {
+		switch_copy_string(buf, "re-bridge", len);
+	} else {
+		switch_copy_string(buf, "disable", len);
+	}
+
+	return buf;
 }
 
 const ht_sql_query_t *ht_config_query(const ht_config_t *cfg, const char *id)

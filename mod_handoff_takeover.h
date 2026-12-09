@@ -48,6 +48,16 @@
 #define HT_TECHNOLOGY "sofia"
 
 /*
+ * Restore-point marker (mod_handoff_takeover__restore_point.md). A dialplan
+ * sets `set HT-RESTORE-POINT=true`; the restore-point step finds the LAST
+ * such <application> ABOVE the last_executed boundary in the first callflow's
+ * <extension> and drops everything before it, so recovery resumes at that
+ * application. The value MUST be exactly "true" (case-insensitive); it is used
+ * only as a detection tag. One marker name for the whole module.
+ */
+#define HT_META_RESTORE_POINT "HT-RESTORE-POINT"
+
+/*
  * Event contract (spec v2 11.2). Every handoff_takeover::* event carries
  * `schema-version` so a consumer can pin the field set it was written for.
  */
@@ -62,6 +72,7 @@
 #define HT_EVENT_SESSIONS_PURGE      "handoff_takeover::sessions_purge"
 #define HT_EVENT_SESSIONS_PURGE_DONE "handoff_takeover::sessions_purge_done"
 #define HT_EVENT_SOURCE_UNREACHABLE  "handoff_takeover::source_unreachable"
+#define HT_EVENT_CONFIG_RELOAD       "handoff_takeover::config_reload"
 
 /* API syntax (spec v2 8) */
 #define HT_TAKEOVER_SYNTAX "<switchs_uuid> [quota] | retry [<uuid>]"

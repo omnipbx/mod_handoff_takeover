@@ -263,6 +263,7 @@ switch_status_t ht_api_status(switch_stream_handle_t *stream)
 							   cfg->n_queries ? "" : " -- <uuid> and quota are unavailable");
 		stream->write_function(stream, "  config:             %s%s\n",
 							   cfg->loaded ? "" : "(not loaded) ", cfg->path);
+		stream->write_function(stream, "  config-generation:  %u\n", cfg->generation);
 		ht_config_release(cfg);
 	} else {
 		stream->write_function(stream, "  rules:              n/a\n");
@@ -408,41 +409,86 @@ switch_status_t ht_api_list_reset(switch_stream_handle_t *stream)
 	return SWITCH_STATUS_SUCCESS;
 }
 
+/*
+ * Observability (spec v2 8.7): fire handoff_takeover::config_reload after every
+ * reload attempt. Headers: result=ok|failed, generation, profiles, changed.
+ * schema-version comes from ht_event_create().
+ */
+static void ht_api_fire_config_reload(switch_bool_t ok, uint32_t generation,
+									  int profiles, switch_bool_t changed)
+{
+	switch_event_t *event = NULL;
+
+	if (ht_event_create(&event, HT_EVENT_CONFIG_RELOAD) == SWITCH_STATUS_SUCCESS) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", ok ? "ok" : "failed");
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "generation", "%u", generation);
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "profiles", "%d", profiles);
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "changed",
+									   changed ? "true" : "false");
+		switch_event_fire(&event);
+	}
+}
+
 switch_status_t ht_api_reload(switch_stream_handle_t *stream)
 {
 	char err[256] = "";
 	switch_bool_t changed = SWITCH_FALSE;
 	const ht_config_t *cfg;
+	const char *xml_err = NULL;
+	uint32_t generation = 0;
+	int profiles = 0;
 
 	if (ht_config_reload(err, sizeof(err), &changed) != SWITCH_STATUS_SUCCESS) {
 		stream->write_function(stream,
 							   "-ERR configuration reload failed: %s (previous configuration kept)\n",
 							   err);
+		ht_api_fire_config_reload(SWITCH_FALSE, 0, 0, changed);
 		return SWITCH_STATUS_FALSE;
 	}
 
 	cfg = ht_config_acquire();
 
 	if (cfg) {
+		const ht_profile_rules_t *pr;
+
+		generation = cfg->generation;
+		profiles = cfg->n_profiles;
+
 		stream->write_function(stream,
-							   "+OK configuration reloaded (profiles=%d, vars=%d, adds=%d, removes=%d, skipped=%d)\n",
-							   cfg->n_profiles, cfg->n_vars, cfg->n_adds, cfg->n_removes, cfg->n_skipped);
+							   "+OK configuration reloaded (generation=%u, profiles=%d, vars=%d, "
+							   "adds=%d, removes=%d, skipped=%d)\n",
+							   cfg->generation, cfg->n_profiles, cfg->n_vars, cfg->n_adds,
+							   cfg->n_removes, cfg->n_skipped);
+
+		/* effective per-profile policy, so the applied state is visible */
+		for (pr = cfg->profiles; pr; pr = pr->next) {
+			char rp[32];
+
+			stream->write_function(stream,
+								   "   profile %s/%s restore-point=%s allow-record-route=%s\n",
+								   pr->name, pr->direction,
+								   ht_config_restore_point_str(pr, rp, sizeof(rp)),
+								   pr->allow_record_route ? "true" : "false");
+		}
+
 		ht_config_release(cfg);
 	} else {
 		stream->write_function(stream, "+OK configuration reloaded\n");
 	}
 
-	if (changed) {
-		const char *xml_err = NULL;
-
-		if (switch_xml_reload(&xml_err) == SWITCH_STATUS_SUCCESS) {
-			stream->write_function(stream, "   xml_reload: ok\n");
-		} else {
-			stream->write_function(stream, "   xml_reload: warning: %s\n", switch_str_nil(xml_err));
-		}
+	/*
+	 * Always rebuild the core configuration tree (freeswitch.xml + its
+	 * includes) so the whole hierarchy stays consistent after the module's own
+	 * file was re-read (spec v2 8.7). Previously this ran only when the module
+	 * file changed, which left the core cache stale on unrelated edits.
+	 */
+	if (switch_xml_reload(&xml_err) == SWITCH_STATUS_SUCCESS) {
+		stream->write_function(stream, "   xml_reload: ok\n");
 	} else {
-		stream->write_function(stream, "   xml_reload: skipped (configuration file unchanged)\n");
+		stream->write_function(stream, "   xml_reload: warning: %s\n", switch_str_nil(xml_err));
 	}
+
+	ht_api_fire_config_reload(SWITCH_TRUE, generation, profiles, changed);
 
 	return SWITCH_STATUS_SUCCESS;
 }
