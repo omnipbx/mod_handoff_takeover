@@ -997,34 +997,34 @@ A map for installers and ESL consumers: which header each
 `schema-version` is present on every event: it is added centrally
 (`ht_event_create()` locally, `ht_esl_event_create()` for the remote event).
 
-| Header | takeover_done | takeover_failed | recovery_aborted | sessions_purge (request) | sessions_purge_done (ack) | source_unreachable | config_reload |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| `schema-version` (string) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `result` (string) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` | `ok`/`failed` |
-| `reason` (string) | — | — | ✓ | — | — | ✓ | — |
-| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
-| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
-| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — | — |
-| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — | — |
-| `claimed` (number) | ✓ | — | — | — | — | — | — |
-| `recovered` (number) | ✓ | — | — | — | — | — | — |
-| `verified` (number) | ✓ | ✓ | — | — | — | — | — |
-| `failed` (number) | ✓ | ✓ | — | — | ✓ | — | — |
-| `cleaned` (number) | — | — | — | — | ✓ | — | — |
-| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — | — |
-| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — | — |
-| `duration-ms` (number) | ✓ | — | — | — | — | — | — |
-| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
-| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
-| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ | — |
-| `chunk-index` (number) | — | — | — | ✓ | ✓ | — | — |
-| `chunk-total` (number) | — | — | — | ✓ | ✓ | — | — |
-| `host` (string) | — | — | — | — | — | ✓ | — |
-| `requested` (number) | — | — | — | — | — | ✓ | — |
-| `event` (string) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) | — |
-| `generation` (number) | — | — | — | — | — | — | ✓ |
-| `profiles` (number) | — | — | — | — | — | — | ✓ |
-| `changed` (string) | — | — | — | — | — | — | ✓ (`true`/`false`) |
+| Header | takeover_start | takeover_done | takeover_failed | recovery_aborted | sessions_purge (request) | sessions_purge_done (ack) | source_unreachable | config_reload |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (string) | `1` | `1` | `1` | `1` | `2` / `1` (failback) | `2` / `1` (failback) | `1` | `1` |
+| `result` (string) | `all`/`quota` | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` | `ok`/`failed` |
+| `reason` (string) | — | — | — | ✓ | — | — | ✓ | — |
+| `target` (uuid ²) | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source` (uuid ²) | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source-switchs-uuid` (uuid ²) | ✓ | ✓ | — | — | — | — | — | — |
+| `switchs-uuid` (uuid ²) | — | — | — | ✓ | — | — | — | — |
+| `claimed` (number) | — | ✓ | — | — | — | — | — | — |
+| `recovered` (number) | — | ✓ | — | — | — | — | — | — |
+| `verified` (number) | — | ✓ | ✓ | — | — | — | — | — |
+| `failed` (number) | — | ✓ | ✓ | — | — | ✓ | — | — |
+| `cleaned` (number) | — | — | — | — | — | ✓ | — | — |
+| `uuids` (uuids ³) | — | ✓ | ✓ | — | — ⁴ | — | — | — |
+| `failed-uuids` (uuids ³) | — | ✓ | ✓ | — | — | — | — | — |
+| `duration-ms` (number) | — | ✓ | — | — | — | — | — | — |
+| `uuids_cleaned` (uuids ³) | — | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `uuids_failed` (uuids ³) | — | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `batch-id` (uuid ²) | — | — | — | — | ✓ | ✓ | ✓ | — |
+| `chunk-index` (number) | — | — | — | — | ✓ | ✓ | — | — |
+| `chunk-total` (number) | — | — | — | — | ✓ | ✓ | — | — |
+| `host` (string) | — | — | — | — | — | — | ✓ | — |
+| `requested` (number) | — | — | — | — | — | — | ✓ | — |
+| `event` (string) | — | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) | — |
+| `generation` (number) | — | — | — | — | — | — | — | ✓ |
+| `profiles` (number) | — | — | — | — | — | — | — | ✓ |
+| `changed` (string) | — | — | — | — | — | — | — | ✓ (`true`/`false`) |
 
 ¹ only with `ack-lists="true"` (default, §6.3). With `false` the lists are
 omitted and only the numeric `cleaned`/`failed` counters remain.
@@ -1066,7 +1066,8 @@ Where they are produced: `takeover_done`/`takeover_failed` —
 [`ht_esl_sessions_purge_batch()`](ht_esl.c:691); `sessions_purge_done` —
 [`ht_fire_purge_done()`](ht_recover.c:1171) and [`ht_purge_fire_done()`](ht_purge.c:528);
 `source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221);
-`config_reload` — [`ht_api_fire_config_reload()`](ht_api.c:411).
+`config_reload` — [`ht_api_fire_config_reload()`](ht_api.c:411);
+`takeover_start` — [`ht_fire_takeover_start()`](ht_claim.c:164).
 
 #### 5.5.8. `handoff_takeover::source_unreachable`
 
@@ -1115,6 +1116,28 @@ record-route policy), and it always ends with `xml_reload: ok|warning` — the c
 hierarchy stays consistent.
 
 Subscription: `event plain CUSTOM handoff_takeover::config_reload`.
+
+#### 5.5.10. `handoff_takeover::takeover_start`
+
+Fired at the very start of a takeover run, so a subscriber (e.g.
+`mod_handoff_cluster`) knows the recovery process has begun. It carries no
+counters — only the identity of the run.
+
+| Header | Meaning |
+|---|---|
+| `schema-version` | event schema version (`1`) |
+| `result` | `all` — `takeover <src>`; `quota` — `<src> <quota>` |
+| `target` | `switchs_uuid` of the executor (this node) |
+| `source` | `switchs_uuid` of the source being taken over |
+| `source-switchs-uuid` | duplicates `source` (compatibility) |
+
+Emitted from [`ht_fire_takeover_start()`](ht_claim.c:164) at the start of
+[`ht_takeover_run()`](ht_claim.c:185) (`result=all`) and
+[`ht_takeover_selected()`](ht_claim.c:467) (`result=quota`). An empty quota
+selection (`nothing to move`) returns before the start event, so no
+`takeover_start` is emitted when there is nothing to recover.
+
+Subscription: `event plain CUSTOM handoff_takeover::takeover_start`.
 
 ---
 

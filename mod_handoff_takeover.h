@@ -66,6 +66,7 @@
 #define HT_EVENT_SCHEMA_VERSION_CHUNKED "2"
 
 /* CUSTOM event subclasses (spec v2 11.2, 11.2.1) */
+#define HT_EVENT_TAKEOVER_START   "handoff_takeover::takeover_start"
 #define HT_EVENT_TAKEOVER_DONE    "handoff_takeover::takeover_done"
 #define HT_EVENT_TAKEOVER_FAILED  "handoff_takeover::takeover_failed"
 #define HT_EVENT_RECOVERY_ABORTED "handoff_takeover::recovery_aborted"

@@ -990,34 +990,34 @@ source по каждому чанку (`result=ok`); target ретранслир
 `schema-version` есть у всех событий: он добавляется централизованно
 (`ht_event_create()` локально, `ht_esl_event_create()` для удалённого события).
 
-| Заголовок | takeover_done | takeover_failed | recovery_aborted | sessions_purge (запрос) | sessions_purge_done (ack) | source_unreachable | config_reload |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| `schema-version` (строка) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `result` (строка) | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` | `ok`/`failed` |
-| `reason` (строка) | — | — | ✓ | — | — | ✓ | — |
-| `target` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
-| `source` (uuid ²) | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
-| `source-switchs-uuid` (uuid ²) | ✓ | — | — | — | — | — | — |
-| `switchs-uuid` (uuid ²) | — | — | ✓ | — | — | — | — |
-| `claimed` (число) | ✓ | — | — | — | — | — | — |
-| `recovered` (число) | ✓ | — | — | — | — | — | — |
-| `verified` (число) | ✓ | ✓ | — | — | — | — | — |
-| `failed` (число) | ✓ | ✓ | — | — | ✓ | — | — |
-| `cleaned` (число) | — | — | — | — | ✓ | — | — |
-| `uuids` (uuids ³) | ✓ | ✓ | — | — ⁴ | — | — | — |
-| `failed-uuids` (uuids ³) | ✓ | ✓ | — | — | — | — | — |
-| `duration-ms` (число) | ✓ | — | — | — | — | — | — |
-| `uuids_cleaned` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
-| `uuids_failed` (uuids ³) | — | — | — | — | ✓ ¹ ⁴ | — | — |
-| `batch-id` (uuid ²) | — | — | — | ✓ | ✓ | ✓ | — |
-| `chunk-index` (число) | — | — | — | ✓ | ✓ | — | — |
-| `chunk-total` (число) | — | — | — | ✓ | ✓ | — | — |
-| `host` (строка) | — | — | — | — | — | ✓ | — |
-| `requested` (число) | — | — | — | — | — | ✓ | — |
-| `event` (строка) | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) | — |
-| `generation` (число) | — | — | — | — | — | — | ✓ |
-| `profiles` (число) | — | — | — | — | — | — | ✓ |
-| `changed` (строка) | — | — | — | — | — | — | ✓ (`true`/`false`) |
+| Заголовок | takeover_start | takeover_done | takeover_failed | recovery_aborted | sessions_purge (запрос) | sessions_purge_done (ack) | source_unreachable | config_reload |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `schema-version` (строка) | `1` | `1` | `1` | `1` | `2` / `1` (failback) | `2` / `1` (failback) | `1` | `1` |
+| `result` (строка) | `all`/`quota` | `ok`/`fail` | — | `ok`/`fail` | — | `ok`/`fail connect`/`no response` | `fail connect`/`no response` | `ok`/`failed` |
+| `reason` (строка) | — | — | — | ✓ | — | — | ✓ | — |
+| `target` (uuid ²) | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source` (uuid ²) | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
+| `source-switchs-uuid` (uuid ²) | ✓ | ✓ | — | — | — | — | — | — |
+| `switchs-uuid` (uuid ²) | — | — | — | ✓ | — | — | — | — |
+| `claimed` (число) | — | ✓ | — | — | — | — | — | — |
+| `recovered` (число) | — | ✓ | — | — | — | — | — | — |
+| `verified` (число) | — | ✓ | ✓ | — | — | — | — | — |
+| `failed` (число) | — | ✓ | ✓ | — | — | ✓ | — | — |
+| `cleaned` (число) | — | — | — | — | — | ✓ | — | — |
+| `uuids` (uuids ³) | — | ✓ | ✓ | — | — ⁴ | — | — | — |
+| `failed-uuids` (uuids ³) | — | ✓ | ✓ | — | — | — | — | — |
+| `duration-ms` (число) | — | ✓ | — | — | — | — | — | — |
+| `uuids_cleaned` (uuids ³) | — | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `uuids_failed` (uuids ³) | — | — | — | — | — | ✓ ¹ ⁴ | — | — |
+| `batch-id` (uuid ²) | — | — | — | — | ✓ | ✓ | ✓ | — |
+| `chunk-index` (число) | — | — | — | — | ✓ | ✓ | — | — |
+| `chunk-total` (число) | — | — | — | — | ✓ | ✓ | — | — |
+| `host` (строка) | — | — | — | — | — | — | ✓ | — |
+| `requested` (число) | — | — | — | — | — | — | ✓ | — |
+| `event` (строка) | — | — | — | — | — | — | ✓ (`handoff_takeover::sessions_purge`) | — |
+| `generation` (число) | — | — | — | — | — | — | — | ✓ |
+| `profiles` (число) | — | — | — | — | — | — | — | ✓ |
+| `changed` (строка) | — | — | — | — | — | — | — | ✓ (`true`/`false`) |
 
 ¹ только при `ack-lists="true"` (по умолчанию, §6.3). При `false` списки не
 передаются, остаются числовые `cleaned`/`failed`.
@@ -1059,7 +1059,8 @@ source по каждому чанку (`result=ok`); target ретранслир
 [`ht_esl_sessions_purge_batch()`](ht_esl.c:691); `sessions_purge_done` —
 [`ht_fire_purge_done()`](ht_recover.c:1171) и [`ht_purge_fire_done()`](ht_purge.c:528);
 `source_unreachable` — [`ht_fire_source_unreachable()`](ht_recover.c:1221);
-`config_reload` — [`ht_api_fire_config_reload()`](ht_api.c:411).
+`config_reload` — [`ht_api_fire_config_reload()`](ht_api.c:411);
+`takeover_start` — [`ht_fire_takeover_start()`](ht_claim.c:164).
 
 #### 5.5.8. `handoff_takeover::source_unreachable`
 
@@ -1108,6 +1109,28 @@ record-route), и в конце всегда `xml_reload: ok|warning` — ядр
 `freeswitch.xml` оставалась согласованной.
 
 Подписка: `event plain CUSTOM handoff_takeover::config_reload`.
+
+#### 5.5.10. `handoff_takeover::takeover_start`
+
+Фаерится в самом начале takeover-прогона, чтобы подписчик (например,
+`mod_handoff_cluster`) знал, что процесс recovery стартовал. Счётчиков не несёт —
+только идентичность прогона.
+
+| Заголовок | Смысл |
+|---|---|
+| `schema-version` | версия схемы события (`1`) |
+| `result` | `all` — `takeover <src>`; `quota` — `<src> <quota>` |
+| `target` | `switchs_uuid` исполнителя (этот узел) |
+| `source` | `switchs_uuid` источника, с которого забирают |
+| `source-switchs-uuid` | дублирует `source` (совместимость) |
+
+Фаерится из [`ht_fire_takeover_start()`](ht_claim.c:164) в начале
+[`ht_takeover_run()`](ht_claim.c:185) (`result=all`) и
+[`ht_takeover_selected()`](ht_claim.c:467) (`result=quota`). Пустая выборка quota
+(`nothing to move`) возвращается до старта, поэтому `takeover_start` не
+фаерится, когда забирать нечего.
+
+Подписка: `event plain CUSTOM handoff_takeover::takeover_start`.
 
 ---
 

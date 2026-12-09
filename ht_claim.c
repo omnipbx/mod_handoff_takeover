@@ -161,6 +161,26 @@ static void ht_fire_event(const char *source, const char *target,
 	}
 }
 
+/*
+	* handoff_takeover::takeover_start (spec v2 11.2): fired at the very start of a
+	* takeover run so a subscriber (e.g. mod_handoff_cluster) knows the recovery
+	* process has begun. `kind` is "all" (`takeover <src>`) or "quota"
+	* (`<src> <quota>`); source-switchs-uuid duplicates source for compatibility.
+	*/
+static void ht_fire_takeover_start(const char *source, const char *target, const char *kind)
+{
+	switch_event_t *event = NULL;
+
+	if (ht_event_create(&event, HT_EVENT_TAKEOVER_START) == SWITCH_STATUS_SUCCESS) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "result", switch_str_nil(kind));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "target", switch_str_nil(target));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source", switch_str_nil(source));
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "source-switchs-uuid",
+									   switch_str_nil(source));
+		switch_event_fire(&event);
+	}
+}
+
 static switch_status_t ht_takeover_run(const char *source_switchs_uuid, uint32_t quota,
 									   ht_hist_type_t hist_type, switch_stream_handle_t *stream)
 {
@@ -193,6 +213,9 @@ static switch_status_t ht_takeover_run(const char *source_switchs_uuid, uint32_t
 
 	ht_counters_takeover_started();
 	ht_globals_last_source(source_switchs_uuid, "");
+
+	/* the recovery process starts now (spec v2 11.2) */
+	ht_fire_takeover_start(source_switchs_uuid, my, "all");
 
 	if (switch_core_db_handle(&db) != SWITCH_STATUS_SUCCESS) {
 		HT_WRITE(stream, "-ERR cannot open core db\n");
@@ -471,6 +494,9 @@ static switch_status_t ht_takeover_selected(const char *source, struct ht_uuid_l
 
 	ht_counters_takeover_started();
 	ht_globals_last_source(source, "");
+
+	/* the recovery process starts now (spec v2 11.2) */
+	ht_fire_takeover_start(source, ht_globals.switchs_uuid, "quota");
 
 	ht_sql_params_system(&params, tech, sizeof(tech), rt, sizeof(rt), tgt, sizeof(tgt));
 	ht_sql_quote_into(src, sizeof(src), source);
