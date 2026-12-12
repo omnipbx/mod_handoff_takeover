@@ -1,0 +1,69 @@
+diff --git a/src/mod/endpoints/mod_sofia/mod_sofia.c b/src/mod/endpoints/mod_sofia/mod_sofia.c
+index 8cdc3f9..c323ee7 100644
+--- a/src/mod/endpoints/mod_sofia/mod_sofia.c
++++ b/src/mod/endpoints/mod_sofia/mod_sofia.c
+@@ -432,6 +432,23 @@ switch_status_t sofia_on_hangup(switch_core_session_t *session)
+
+ 	switch_mutex_lock(tech_pvt->sofia_mutex);
+
++	/*
++	 * handoff_takeover: a ghost copy of a session already resurrected on
++	 * another node must die silently. Do NOT suppress nua_bye() (that leaks
++	 * the handle: session timer fires 408 later, and shutdown nua_destroy()
++	 * floods BYE). Instead redirect the outbound BYE to a discard sink so the
++	 * dialog terminates normally, the handle is freed, and the client never
++	 * sees the BYE. NUTAG_SESSION_TIMER(0) stops the RFC4028 timer.
++	 */
++	if (switch_true(switch_channel_get_variable(channel, "suppress_bye")) &&
++		switch_channel_test_flag(channel, CF_ANSWERED)) {
++		if (tech_pvt->nh) {
++			nua_set_hparams(tech_pvt->nh,
++				NUTAG_PROXY("sip:127.0.0.1:9;transport=udp"),
++				NUTAG_SESSION_TIMER(0),
++				TAG_END());
++		}
++	}
+
+ 	if (!switch_channel_test_flag(channel, CF_ANSWERED)) {
+ 		if (switch_channel_direction(channel) == SWITCH_CALL_DIRECTION_OUTBOUND) {
+diff --git a/src/switch_core_sqldb.c b/src/switch_core_sqldb.c
+index 165c9bd..c84bd40 100644
+--- a/src/switch_core_sqldb.c
++++ b/src/switch_core_sqldb.c
+@@ -3377,6 +3377,7 @@ SWITCH_DECLARE(void) switch_core_sql_exec(const char *sql)
+ SWITCH_DECLARE(void) switch_core_recovery_untrack(switch_core_session_t *session, switch_bool_t force)
+ {
+ 	char *sql = NULL;
++	const char *switchs_uuid = NULL;
+ 	switch_channel_t *channel = switch_core_session_get_channel(session);
+ 
+ 	if (!sql_manager.manage) {
+@@ -3398,7 +3399,27 @@ SWITCH_DECLARE(void) switch_core_recovery_untrack(switch_core_session_t *session
+ 	if (switch_channel_test_flag(channel, CF_TRACKED) || force) {
+ 
+ 		if (force) {
+-			sql = switch_mprintf("delete from recovery where uuid='%q'", switch_core_session_get_uuid(session));
++			/*
++			 * The recovery table is shared cluster-wide (Tarantool
++			 * multi-master) and mod_tarantool injects the owner node into
++			 * every INSERT ($${switchs_uuid}, tarantool.conf.xml <addField>).
++			 * A row already claimed by another node (switchs_uuid != this
++			 * node) must NOT be removed here: otherwise teardown on the old
++			 * owner deletes the target's claimed row by uuid alone and the
++			 * addressed takeover loses it. Scope the delete by the owner;
++			 * when the node identity is not configured, keep the legacy
++			 * uuid-only form (worst case is a leftover row, never a foreign
++			 * row removed).
++			 */
++			switchs_uuid = switch_core_get_variable("switchs_uuid");
++
++			if (zstr(switchs_uuid)) {
++				sql = switch_mprintf("delete from recovery where uuid='%q'",
++									 switch_core_session_get_uuid(session));
++			} else {
++				sql = switch_mprintf("delete from recovery where uuid='%q' and switchs_uuid='%q'",
++									 switch_core_session_get_uuid(session), switchs_uuid);
++			}
+ 
+ 		} else {
+ 			sql = switch_mprintf("delete from recovery where runtime_uuid='%q' and uuid='%q'",

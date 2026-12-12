@@ -126,9 +126,26 @@ stock FreeSWITCH recovery engine.
 
 ## 2. Requirements
 
-### 2.1. Core patch: `suppress_bye` in `mod_sofia`
+### 2.1. Core patch: `suppress_bye` in `mod_sofia` + owner scoping in `switch_core_sqldb.c`
 
-The only core change is in `sofia_on_hangup()`
+The module requires **one** core patch, attached at
+[`src/mod/applications/mod_handoff_takeover/patch/0030-handoff_takeover.patch`](patch/0030-handoff_takeover.patch)
+(installed as `debian/patches/0030-handoff_takeover.patch`). It carries two
+independent changes:
+
+1. **`suppress_bye` in `mod_sofia`** — a silent teardown of a ghost leg (below);
+2. **owner scoping in `switch_core_sqldb.c`** — `switch_core_recovery_untrack()`
+   must not delete a `recovery` row already claimed by another node (end of this
+   section).
+
+Apply it before building, from the FreeSWITCH tree root:
+
+```bash
+patch -p1 < src/mod/applications/mod_handoff_takeover/patch/0030-handoff_takeover.patch
+# deb package: dpkg-buildpackage applies debian/patches/* automatically
+```
+
+The first change is in `sofia_on_hangup()`
 ([`mod_sofia.c:433`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c#L433), reference —
 [upstream v1.11.3, line 433](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c#L433)):
 right after `switch_mutex_lock(tech_pvt->sofia_mutex)` and **before** the
@@ -174,8 +191,41 @@ BYE to the sink.
 
 **Without the patch `purge` terminates the call with a BYE.**
 
-No other core changes are required: `switch_core_sqldb.c` stays stock (a
-deliberate decision; the residual shared-DB risk is covered in §8).
+The second change is in `switch_core_recovery_untrack()`
+([`switch_core_sqldb.c:3377`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_sqldb.c#L3377),
+reference — [upstream v1.11.3](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/switch_core_sqldb.c)).
+The `force` branch deleted a recovery row by `uuid` alone:
+
+```c
+sql = switch_mprintf("delete from recovery where uuid='%q'",
+                     switch_core_session_get_uuid(session));
+```
+
+The `recovery` table is shared cluster-wide (Tarantool multi-master) and
+`mod_tarantool` injects the owner node into every `INSERT`
+(`$${switchs_uuid}`, `tarantool.conf.xml` `<addField>`). Deleting by `uuid`
+alone let a node's session teardown drop a row already claimed by another node
+(`switchs_uuid != this node`), so an addressed takeover lost it — in the
+node08→node04 run the b-leg of a bridged call was never resurrected on the
+target because its row was gone before the recover `SELECT`. The patch scopes
+the delete by the owner:
+
+```c
+switchs_uuid = switch_core_get_variable("switchs_uuid");
+
+if (zstr(switchs_uuid)) {
+    sql = switch_mprintf("delete from recovery where uuid='%q'",
+                         switch_core_session_get_uuid(session));
+} else {
+    sql = switch_mprintf("delete from recovery where uuid='%q' and switchs_uuid='%q'",
+                         switch_core_session_get_uuid(session), switchs_uuid);
+}
+```
+
+When the node identity is unset, the legacy uuid-only form is kept (the worst
+case is then a leftover row, never a foreign row removed). With both hunks
+applied, recovery and purge no longer collide across nodes; the residual
+shared-DB notes are in §8.
 
 ### 2.2. Global variable `$${switchs_uuid}`
 
@@ -1472,7 +1522,7 @@ an API to reserve a specific port (backlog).
 | Mode B (cross-wire) | not implemented | backlog |
 | Orphan scheduler | not implemented | manual `purge all` / Stage 4 |
 | `purge all` | also destroys legitimate calls | use only when a node returns after a partition |
-| Shared DB + split-brain | the core `CHANNEL_UUID`/`CHANNEL_DESTROY` update `channels`/`calls` **without** `hostname`: a rename/delete on one node affects the other node's row. `switch_core_sqldb.c` is left stock | `purge` cleans its own rows by `hostname`, but stock core events are global; in split-brain do not rely on `channels`/`calls`, the source of truth is `recovery` + `list sessions` |
+| Shared DB + split-brain | the core `CHANNEL_UUID`/`CHANNEL_DESTROY` update `channels`/`calls` **without** `hostname`: a rename/delete on one node affects the other node's row. The only core change is the owner-scoped `recovery` untrack delete (§2.1, `0030-handoff_takeover.patch`); `channels`/`calls` stay stock | `purge` cleans its own rows by `hostname`, but stock core events are global; in split-brain do not rely on `channels`/`calls`, the source of truth is `recovery` + `list sessions` |
 
 ### 8.1. Out of scope
 

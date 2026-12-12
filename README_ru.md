@@ -121,9 +121,26 @@ recovery с «удержанием» вызова (hold-technology) и ручн�
 
 ## 2. Требования
 
-### 2.1. Патч ядра: `suppress_bye` в `mod_sofia`
+### 2.1. Патч ядра: `suppress_bye` в `mod_sofia` + owner scoping в `switch_core_sqldb.c`
 
-Единственная правка ядра — в `sofia_on_hangup()`
+Модулю нужен **один** патч ядра, приложенный в
+[`src/mod/applications/mod_handoff_takeover/patch/0030-handoff_takeover.patch`](patch/0030-handoff_takeover.patch)
+(ставится как `debian/patches/0030-handoff_takeover.patch`). В нём две
+независимые правки:
+
+1. **`suppress_bye` в `mod_sofia`** — тихое гашение призрачной ноги (ниже);
+2. **owner scoping в `switch_core_sqldb.c`** — `switch_core_recovery_untrack()`
+   не должен удалять строку `recovery`, уже заклеймленную другой нодой (конец
+   раздела).
+
+Применить перед сборкой, из корня дерева FreeSWITCH:
+
+```bash
+patch -p1 < src/mod/applications/mod_handoff_takeover/patch/0030-handoff_takeover.patch
+# deb-пакет: dpkg-buildpackage применяет debian/patches/* автоматически
+```
+
+Первая правка — в `sofia_on_hangup()`
 ([`mod_sofia.c:433`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c#L433), ориентир —
 [upstream v1.11.3, строка 433](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/mod/endpoints/mod_sofia/mod_sofia.c#L433)):
 сразу после `switch_mutex_lock(tech_pvt->sofia_mutex)` и **до** веток
@@ -169,8 +186,41 @@ if (switch_true(switch_channel_get_variable(channel, "suppress_bye"))) {
 
 **Без патча `purge` завершает звонок с BYE.**
 
-Прочие правки ядра не требуются: `switch_core_sqldb.c` остаётся стоковым
-(осознанное решение; остаточный риск общей БД — в §8).
+Вторая правка — в `switch_core_recovery_untrack()`
+([`switch_core_sqldb.c:3377`](https://github.com/signalwire/freeswitch/tree/v1.11.3/src/switch_core_sqldb.c#L3377),
+ориентир — [upstream v1.11.3](https://github.com/signalwire/freeswitch/blob/v1.11.3/src/switch_core_sqldb.c)).
+Ветка `force` удаляла строку `recovery` только по `uuid`:
+
+```c
+sql = switch_mprintf("delete from recovery where uuid='%q'",
+                     switch_core_session_get_uuid(session));
+```
+
+Таблица `recovery` — общая на весь кластер (Tarantool multi-master), и
+`mod_tarantool` инжектит ноду-владельца в каждый `INSERT`
+(`$${switchs_uuid}`, `tarantool.conf.xml` `<addField>`). Удаление только по
+`uuid` позволяло teardown сессии на ноде снести строку, уже заклеймленную
+другой нодой (`switchs_uuid != эта нода`), из-за чего адресный перенос терял
+её — в прогоне node08→node04 b-leg сбриджованного звонка не возродился на
+цели, т.к. его строка исчезла до recover-`SELECT`. Патч ограничивает удаление
+владельцем:
+
+```c
+switchs_uuid = switch_core_get_variable("switchs_uuid");
+
+if (zstr(switchs_uuid)) {
+    sql = switch_mprintf("delete from recovery where uuid='%q'",
+                         switch_core_session_get_uuid(session));
+} else {
+    sql = switch_mprintf("delete from recovery where uuid='%q' and switchs_uuid='%q'",
+                         switch_core_session_get_uuid(session), switchs_uuid);
+}
+```
+
+Если идентификатор узла не задан, сохраняется прежняя форма только по `uuid`
+(худший исход — строка останется, но чужая строка не удалится). С обеими
+правками recovery и purge больше не конфликтуют между нодами; остаточные
+замечания по общей БД — в §8.
 
 ### 2.2. Глобальная переменная `$${switchs_uuid}`
 
@@ -1461,7 +1511,7 @@ probe, **сохраняются как есть**, но не резервиру�
 | Режим B (cross-wire) | не реализован | backlog |
 | Шедулер сирот | не реализован | `purge all` вручную / Этап 4 |
 | `purge all` | уничтожает и легитимные вызовы | применять только при возврате узла после раздела |
-| Общая БД + split-brain | `CHANNEL_UUID`/`CHANNEL_DESTROY` ядра обновляют `channels`/`calls` **без** `hostname`: переименование/удаление на одном узле задевает строку другого. `switch_core_sqldb.c` оставлен стоковым | `purge` чистит свои строки по `hostname`, но штатные события ядра глобальны; при split-brain не полагаться на `channels`/`calls`, источник истины — `recovery` + `list sessions` |
+| Общая БД + split-brain | `CHANNEL_UUID`/`CHANNEL_DESTROY` ядра обновляют `channels`/`calls` **без** `hostname`: переименование/удаление на одном узле задевает строку другого. Единственная правка ядра — owner-scoped удаление `recovery` в untrack (§2.1, `0030-handoff_takeover.patch`); `channels`/`calls` остаются стоковыми | `purge` чистит свои строки по `hostname`, но штатные события ядра глобальны; при split-brain не полагаться на `channels`/`calls`, источник истины — `recovery` + `list sessions` |
 
 ### 8.1. Что не входит в модуль
 
